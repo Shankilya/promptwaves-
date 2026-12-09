@@ -78,6 +78,43 @@ class Forecast(BaseModel):
     benchmark_at_forecast: float | None = None
 
 
+class TraceStep(BaseModel):
+    step: str
+    ms: int = 0
+    status: str = "ok"  # ok | fallback | skipped | error
+    model: str = ""
+    provider: str = ""
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: float = 0.0
+    cost_inr: float = 0.0
+    cached_calls: int = 0
+    llm_calls: int = 0
+    note: str = ""
+
+
+class RunResult(BaseModel):
+    ticker: str
+    forecast: Forecast
+    prior_detail: dict[str, float] = Field(default_factory=dict)
+    claims: list[Claim] = Field(default_factory=list)          # verified claim pool
+    arguments: dict[str, Argument] = Field(default_factory=dict)  # verified points only
+    dropped: list[dict] = Field(default_factory=list)           # {"agent", "claim"}
+    total_claims: int = 0
+    kept_claims: int = 0
+    citation_integrity: float = 1.0
+    summary: str = ""
+    what_could_go_wrong: list[str] = Field(default_factory=list)
+    confidence_note: str = ""
+    guardrail_rewrites: list[str] = Field(default_factory=list)
+    gate_summary: dict[str, int] = Field(default_factory=dict)
+    llm_available: bool = True
+    notices: list[str] = Field(default_factory=list)
+    trace: list[TraceStep] = Field(default_factory=list)
+    total_ms: int = 0
+    created_at: datetime
+
+
 class Quote(BaseModel):
     ticker: str
     price: float

@@ -11,11 +11,13 @@ import streamlit as st
 from dotenv import load_dotenv
 
 import config
-from agents.classifier import get_classifier
+from agents.classifier import LLMClassifier
+from core import pipeline
 from core.feed import FeedStore
 from core.gatekeeper import screen_all, summary
 from data import market, news
-from models import Document
+from llm.client import get_client
+from models import Claim, Document, RunResult
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -32,11 +34,21 @@ def feed() -> FeedStore:
     return st.session_state.feed
 
 
+def session_classifier() -> LLMClassifier | None:
+    """One classifier per session so LLM verdicts persist across re-screens."""
+    if "classifier" not in st.session_state:
+        llm = get_client()
+        st.session_state.classifier = LLMClassifier(llm) if llm.available else None
+    return st.session_state.classifier
+
+
 def rescreen() -> None:
-    """Gatekeeper runs over the whole feed whenever it changes (corroboration is cross-document)."""
+    """Gatekeeper runs over the whole feed whenever it changes (corroboration is cross-document).
+    Page loads reuse verdicts already fetched; new LLM classification happens inside a Run."""
     docs = list(feed().docs.values())
+    clf = session_classifier()
     try:
-        screen_all(docs, classifier=get_classifier())
+        screen_all(docs, classifier=(lambda d: clf(d)) if clf else None)
     except Exception as e:  # noqa: BLE001 - fail closed, never crash
         logging.exception("gatekeeper failed")
         for d in docs:
@@ -93,16 +105,160 @@ def doc_card(d: Document) -> None:
             st.caption(f"[source link]({d.url})")
 
 
+def claim_row(c: Claim, key: str) -> None:
+    """Claim text + clickable citation chip that opens the passage, source, URL and fetch time."""
+    a, b = st.columns([5, 1.3], vertical_alignment="center")
+    a.markdown(md_safe(c.text))
+    hit = feed().get_passage(c.passage_id)
+    with b.popover(f"[{c.passage_id}]", width="stretch", key=f"pop_{key}"):
+        if not hit:
+            st.write("Passage not found.")
+            return
+        d, p = hit
+        st.markdown(f"**{p.id}** · {STATUS_BADGE[d.status]} · tier {d.trust_tier}")
+        st.markdown(f"> {md_safe(p.text)}")
+        st.caption(f"Quote checked: “{c.quote[:200]}”")
+        st.markdown(f"**Source:** {md_safe(d.source_name)}  \n**Fetched:** "
+                    f"{d.fetched_at.astimezone(config.IST).strftime('%d %b %Y %H:%M IST')}")
+        if safe_link(d.url):
+            st.markdown(f"[Open source]({d.url})")
+
+
+def gauge(p: float, prior: float) -> None:
+    import plotly.graph_objects as go  # noqa: PLC0415
+    color = "#2e9e5b" if p >= config.OUTPERFORM_AT else "#d64545" if p <= config.UNDERPERFORM_AT else "#d9a514"
+    fig = go.Figure(go.Indicator(
+        mode="gauge+number", value=p * 100, number={"suffix": "%", "valueformat": ".0f"},
+        gauge={"axis": {"range": [0, 100]}, "bar": {"color": color},
+               "steps": [{"range": [0, 45], "color": "rgba(214,69,69,0.15)"},
+                         {"range": [45, 55], "color": "rgba(217,165,20,0.15)"},
+                         {"range": [55, 100], "color": "rgba(46,158,91,0.15)"}],
+               "threshold": {"line": {"color": "#888", "width": 3}, "value": prior * 100}},
+    ))
+    fig.update_layout(height=210, margin=dict(l=30, r=40, t=10, b=0))
+    st.plotly_chart(fig, width="stretch", config={"staticPlot": True})
+
+
+def render_result(r: RunResult) -> None:
+    f = r.forecast
+    for n in r.notices:
+        st.warning(n)
+    st.markdown(f"### Forecast · {config.COMPANY_NAMES.get(r.ticker, r.ticker)} vs {config.BENCHMARK_NAME}, next 4 weeks")
+    g, info = st.columns([1.2, 2])
+    with g:
+        gauge(f.final_p, f.prior_p)
+        st.caption("Probability the stock beats the NIFTY 50 over ~20 trading days. Grey tick = momentum prior.")
+    with info:
+        arrow = {"outperform": "🟢 Outperform", "underperform": "🔴 Underperform", "neutral": "🟡 Neutral"}[f.direction]
+        st.markdown(f"#### {arrow}")
+        a, b, c = st.columns(3)
+        a.metric("Prior (code)", f"{f.prior_p*100:.1f}%")
+        b.metric("Judge adjustment", f"{f.adjustment_pp:+.1f} pp")
+        c.metric("Final", f"{f.final_p*100:.1f}%")
+        integ = r.citation_integrity
+        badge = "🟢" if integ >= 0.9 else "🟡" if integ >= 0.7 else "🔴"
+        st.markdown(f"{badge} **Citation integrity: {integ*100:.0f}%** ({r.kept_claims}/{r.total_claims} claims "
+                    f"verified; failures are removed, not shown) · ⏱ {r.total_ms/1000:.1f}s · "
+                    f"Gatekeeper: ✅ {r.gate_summary.get('verified', 0)} ⏳ {r.gate_summary.get('unverified', 0)} "
+                    f"⛔ {r.gate_summary.get('quarantined', 0)}")
+        st.caption(f"Prior from relative momentum (z4 {r.prior_detail.get('z4', 0):+.2f}, "
+                   f"z12 {r.prior_detail.get('z12', 0):+.2f}); judge may move it by at most ±15 pp, and only with "
+                   f"cited reasons.")
+
+    st.markdown("#### Plain-language summary")
+    with st.container(border=True):
+        st.markdown(md_safe(r.summary))
+        st.markdown("**What could go wrong**")
+        for w in r.what_could_go_wrong:
+            st.markdown(f"- {md_safe(w)}")
+        st.caption(config.DISCLAIMER)
+
+    st.markdown("#### Debate")
+    cols = st.columns(3)
+    titles = {"bull": "🐂 Bull", "bear": "🐻 Bear", "quant": "📐 Quant"}
+    for col, role in zip(cols, ["bull", "bear", "quant"]):
+        with col, st.container(border=True):
+            st.markdown(f"**{titles[role]}**")
+            a = r.arguments.get(role)
+            if not a or not a.points:
+                st.caption("No verified points.")
+                continue
+            for i, c in enumerate(a.points):
+                claim_row(c, f"{role}{i}")
+            if a.rebuttal:
+                st.markdown("*Rebuttal*")
+                for i, c in enumerate(a.rebuttal):
+                    claim_row(c, f"{role}r{i}")
+
+    st.markdown("#### ⚖️ Judge")
+    with st.container(border=True):
+        st.markdown(md_safe(f.thesis))
+        if f.key_reasons:
+            st.markdown("**Key reasons**")
+            for i, c in enumerate(f.key_reasons):
+                claim_row(c, f"judge{i}")
+        if f.what_would_change_my_mind:
+            st.markdown("**What would change my mind**")
+            for x in f.what_would_change_my_mind:
+                st.markdown(f"- {md_safe(x)}")
+        if r.confidence_note:
+            st.caption(md_safe(r.confidence_note))
+
+    with st.expander(f"🗑️ Dropped claims ({len(r.dropped)}) — failed citation checks, never shown above"):
+        if not r.dropped:
+            st.write("None.")
+        for d in r.dropped:
+            c = d["claim"]
+            st.markdown(f"`{d['agent']}` · **{c['fail_reason']}** · cited `{md_safe(c['passage_id'] or '—')}`  \n"
+                        f"{md_safe(c['text'])}")
+    with st.expander("🧾 Verified claim pool"):
+        for i, c in enumerate(r.claims):
+            claim_row(c, f"pool{i}")
+    with st.expander("🔎 Agent trace"):
+        rows = [{"step": t.step, "status": t.status, "ms": t.ms, "model": t.model, "LLM calls": t.llm_calls,
+                 "cached": t.cached_calls, "tokens in": t.tokens_in, "tokens out": t.tokens_out,
+                 "cost ₹": round(t.cost_inr, 3), "note": t.note} for t in r.trace]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        tin, tout = sum(t.tokens_in for t in r.trace), sum(t.tokens_out for t in r.trace)
+        st.caption(f"Total: {tin:,} tokens in / {tout:,} out · ≈ ₹{sum(t.cost_inr for t in r.trace):.2f} "
+                   f"(${sum(t.cost_usd for t in r.trace):.4f}) · cached re-runs cost 0 tokens")
+
+
+def run_section(ticker: str) -> None:
+    st.divider()
+    llm = get_client()
+    left, right = st.columns([1, 3], vertical_alignment="center")
+    go_btn = left.button("▶ Run analysis", type="primary", width="stretch")
+    right.caption("Gatekeeper → extractor → Bull/Bear/Quant debate (+ rebuttals) → momentum prior → judge → "
+                  "citation verifier → explainer → guardrails."
+                  + ("" if llm.available else "  ⚠ No LLM key configured: deterministic mode."))
+    runs = st.session_state.setdefault("runs", {})
+    if go_btn:
+        with st.status("Running analysis…", expanded=True) as status:
+            try:
+                r = pipeline.run_analysis(ticker, feed(), llm=llm, progress=lambda s: status.write(f"• {s}"),
+                                          classifier=session_classifier())
+                runs[ticker] = r
+                status.update(label=f"Done in {r.total_ms/1000:.1f}s", state="complete", expanded=False)
+            except Exception as e:  # noqa: BLE001
+                logging.exception("run failed")
+                status.update(label="Run failed", state="error")
+                st.error(f"The analysis could not complete: {e}. Deterministic data above is still valid.")
+    if ticker in runs:
+        render_result(runs[ticker])
+
+
 # ---------------------------------------------------------------- tabs
 def analyze_tab() -> None:
     names = {t: f"{config.COMPANY_NAMES[t]} ({t})" for t in config.UNIVERSE}
     c1, c2 = st.columns([3, 1])
     ticker = c1.selectbox("Stock", list(config.UNIVERSE), format_func=names.get)
-    if c2.button("↻ Refresh live data", use_container_width=True):
+    if c2.button("↻ Refresh live data", width="stretch"):
         market._CACHE.clear()
         news._CACHE.clear()
         feed().reset()
         st.session_state.loaded = set()
+        st.session_state.runs = {}  # passage IDs change after a refresh
 
     try:
         q = market.get_live_quote(ticker)
@@ -118,6 +274,9 @@ def analyze_tab() -> None:
 
     with st.spinner("Fetching live metrics and news…"):
         load_live(ticker)
+
+    run_section(ticker)
+    st.divider()
 
     st.subheader(f"Metrics vs {config.BENCHMARK_NAME}")
     m = st.session_state.get(f"metrics:{ticker}")
@@ -149,7 +308,7 @@ def analyze_tab() -> None:
             reb.index = pd.to_datetime(reb.index)
             fig = px.line(reb, labels={"value": "rebased (100 = start)", "index": "", "variable": ""})
             fig.update_layout(height=280, margin=dict(l=0, r=0, t=10, b=0), legend=dict(orientation="h", y=1.1))
-            st.plotly_chart(fig, use_container_width=True, config={"staticPlot": True})
+            st.plotly_chart(fig, width="stretch", config={"staticPlot": True})
             st.caption("6-month performance, rebased to 100. Fetched live from yfinance.")
         except Exception:  # noqa: BLE001
             pass

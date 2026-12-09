@@ -361,6 +361,12 @@ def screen_all(docs: list[Document], classifier: Callable[[Document], dict | Non
     stage_c(docs)
     stage_c_extras(docs, now)
     if classifier is not None:
+        prefetch = getattr(classifier, "prefetch", None)
+        if callable(prefetch):  # batch LLM calls; failures leave deterministic statuses untouched
+            try:
+                prefetch([d for d in docs if d.source_type != "market_data" and d.status != "quarantined"])
+            except Exception:  # noqa: BLE001
+                pass
         for d in docs:
             if d.source_type != "market_data" and d.status != "quarantined":
                 stage_d(d, classifier)

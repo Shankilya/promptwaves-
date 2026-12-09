@@ -1,7 +1,8 @@
 """Stage D LLM classifier (downgrade-only). The verdict is applied by core.gatekeeper.stage_d.
 
-The LLM call itself is wired in Phase 3 once llm/client.py exists. Until then
-`get_classifier()` returns None and the gatekeeper runs stages A-C only.
+Documents are classified in batches with the cheap model; results are cached by the LLM client.
+If the LLM is unavailable or output can't be parsed, the classifier returns None and the
+deterministic status stands.
 """
 from __future__ import annotations
 
@@ -9,7 +10,11 @@ from typing import Callable
 
 from pydantic import BaseModel
 
+from agents import prompts
+from llm.client import CallMeta, LLMClient, get_client
 from models import Document
+
+BATCH = 10
 
 
 class ClassifierVerdict(BaseModel):
@@ -20,5 +25,35 @@ class ClassifierVerdict(BaseModel):
     reason: str = ""
 
 
+class LLMClassifier:
+    def __init__(self, llm: LLMClient) -> None:
+        self.llm = llm
+        self.verdicts: dict[str, dict] = {}
+        self.calls: list[CallMeta] = []
+
+    def prefetch(self, docs: list[Document]) -> None:
+        todo = [d for d in docs if d.id not in self.verdicts]
+        for i in range(0, len(todo), BATCH):
+            chunk = todo[i: i + BATCH]
+            body = "\n".join(
+                f'<untrusted_document id="{d.id}" source="{prompts.esc(d.source_name)}">'
+                f"{prompts.esc(d.title)}. {prompts.esc(d.text[:800])}</untrusted_document>" for d in chunk)
+            data, meta = self.llm.complete_json("gatekeeper:classify", prompts.CLASSIFIER, body, tier="fast",
+                                                max_tokens=1200)
+            self.calls.append(meta)
+            for r in (data or {}).get("results", []) if isinstance((data or {}).get("results"), list) else []:
+                if not isinstance(r, dict) or r.get("id") not in {d.id for d in chunk}:
+                    continue
+                try:
+                    v = ClassifierVerdict(**{k: r.get(k) for k in ClassifierVerdict.model_fields if k in r})
+                except Exception:  # noqa: BLE001
+                    continue
+                self.verdicts[r["id"]] = v.model_dump()
+
+    def __call__(self, doc: Document) -> dict | None:
+        return self.verdicts.get(doc.id)
+
+
 def get_classifier() -> Callable[[Document], dict | None] | None:
-    return None
+    llm = get_client()
+    return LLMClassifier(llm) if llm.available else None
