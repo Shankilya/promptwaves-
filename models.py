@@ -32,6 +32,7 @@ class Document(BaseModel):
     source_name: str
     source_type: SourceType
     url: str | None = None
+    source_domain: str | None = None  # publisher domain when url is a redirect (e.g. Google News)
     published_at: datetime | None = None
     fetched_at: datetime
     text: str

@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote_plus, urlparse
 
@@ -18,7 +18,7 @@ import feedparser
 import requests
 
 import config
-from models import Document, Flag
+from models import Document
 
 log = logging.getLogger(__name__)
 _CACHE: dict[str, tuple[float, list[Document]]] = {}
@@ -63,12 +63,6 @@ def _entry_time(e: Any) -> datetime | None:
     return datetime(*st[:6], tzinfo=timezone.utc) if st else None
 
 
-def _stale_flag(doc: Document) -> None:
-    if doc.published_at and datetime.now(timezone.utc) - doc.published_at > timedelta(days=config.NEWS_STALE_DAYS):
-        doc.flags.append(Flag(code="STALE", detail=f"Published more than {config.NEWS_STALE_DAYS} days ago",
-                              evidence=doc.published_at.strftime("%d %b %Y")))
-
-
 def fetch_rss(query: str, ticker: str | None) -> list[Document]:
     url = config.GOOGLE_NEWS_RSS.format(q=quote_plus(query))
     resp = requests.get(url, headers=_UA, timeout=config.HTTP_TIMEOUT_S)
@@ -92,10 +86,9 @@ def fetch_rss(query: str, ticker: str | None) -> list[Document]:
         st, tier = classify_source(pub_domain, publisher)
         doc = Document(
             ticker=ticker, title=title, source_name=f"{publisher} ({pub_domain})" if pub_domain else publisher,
-            source_type=st, url=e.get("link"), published_at=_entry_time(e), fetched_at=now,
+            source_type=st, url=e.get("link"), source_domain=pub_domain or None, published_at=_entry_time(e), fetched_at=now,
             text=text, trust_tier=tier,
         )
-        _stale_flag(doc)
         docs.append(doc)
     return docs
 
@@ -120,7 +113,6 @@ def fetch_newsapi(query: str, ticker: str | None) -> list[Document]:
             url=a.get("url"), published_at=datetime.fromisoformat(pub.replace("Z", "+00:00")) if pub else None,
             fetched_at=now, text=_clean(f"{a.get('title', '')}. {a.get('description') or ''}"), trust_tier=tier,
         )
-        _stale_flag(doc)
         docs.append(doc)
     return docs
 
