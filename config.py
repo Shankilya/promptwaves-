@@ -101,6 +101,11 @@ GROQ_MODEL_FAST = "openai/gpt-oss-20b"      # classifier, translation
 # Gemini fallback
 GEMINI_MODEL_STRONG = "gemini-3.8-flash"
 GEMINI_MODEL_FAST = "gemini-3.5-flash-lite"
+# NVIDIA API catalog, OpenAI-compatible (second fallback, e.g. when Gemini hits its rate limit).
+# IDs taken from GET https://integrate.api.nvidia.com/v1/models on 2026-12-09.
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+NVIDIA_MODEL_STRONG = "mistralai/mistral-large-4-1t-a52b"
+NVIDIA_MODEL_FAST = "nvidia/nemotron-3.5-lightning-30b-a3b"
 # USD per 1M tokens (input, output); Gemini prices to be confirmed in Phase 3
 MODEL_PRICES_USD: dict[str, tuple[float, float]] = {
     GROQ_MODEL_STRONG: (0.33, 0.71),

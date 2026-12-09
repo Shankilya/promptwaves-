@@ -58,12 +58,12 @@ Fetched data is cached briefly (quotes 60 s, windows 15 min, news 10 min). A las
 
 All model IDs live in [`config.py`](config.py) and nowhere else.
 
-| Role | Primary (Groq) | Fallback (Gemini) |
-|---|---|---|
-| Extractor, debate, judge | `openai/gpt-oss-120b` | `gemini-3.8-flash` |
-| Gatekeeper classifier, explainer, translation | `openai/gpt-oss-20b` | `gemini-3.5-flash-lite` |
+| Role | Primary (Groq) | Fallback 1 (Gemini) | Fallback 2 (NVIDIA API catalog) |
+|---|---|---|---|
+| Extractor, debate, judge | `openai/gpt-oss-120b` | `gemini-3.8-flash` | `mistralai/mistral-large-4-1t-a52b` |
+| Gatekeeper classifier, explainer, translation | `openai/gpt-oss-20b` | `gemini-3.5-flash-lite` | `nvidia/nemotron-3.5-lightning-30b-a3b` |
 
-If no key is set or both providers fail, the app still renders the metrics, Gatekeeper and momentum prior, with a clear "LLM unavailable" notice.
+Providers are tried in order. A rate-limit or quota error (HTTP 429) skips straight to the next provider. If no key is set or every provider fails, the app still renders the metrics, Gatekeeper and momentum prior, with a clear "LLM unavailable" notice.
 
 ## AI coding assistant disclosure
 
@@ -104,9 +104,9 @@ Failed claims are removed and listed under "Dropped claims" with the reason. **C
 ```bash
 python -m venv .venv && . .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env                              # add GROQ_API_KEY and/or GEMINI_API_KEY
+cp .env.example .env                              # add GROQ_API_KEY / GEMINI_API_KEY / NVIDIA_API_KEY
 streamlit run app.py
-pytest -q                                         # 60 tests
+pytest -q                                         # 63 tests
 python scripts/run_evals.py                       # writes evals/results.json
 ```
 
@@ -114,7 +114,7 @@ python scripts/run_evals.py                       # writes evals/results.json
 
 1. Push this repo to GitHub.
 2. On share.streamlit.io, create a new app → this repo → `app.py`.
-3. Under **Settings → Secrets**, add `GROQ_API_KEY` and `GEMINI_API_KEY` (TOML format). Never commit keys.
+3. Under **Settings → Secrets**, add `GROQ_API_KEY`, `GEMINI_API_KEY` and `NVIDIA_API_KEY` (TOML format). Never commit keys.
 
 ## Limitations
 

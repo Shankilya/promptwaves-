@@ -106,6 +106,7 @@ class LLMClient:
     def __init__(self) -> None:
         self.groq_key = _secret("GROQ_API_KEY")
         self.gemini_key = _secret("GEMINI_API_KEY")
+        self.nvidia_key = _secret("NVIDIA_API_KEY")
         self._groq = None
         self._gemini = None
         self._cache = _Cache()
@@ -114,7 +115,7 @@ class LLMClient:
     # ------------------------------------------------------------ status
     @property
     def available(self) -> bool:
-        return bool(self.groq_key or self.gemini_key)
+        return bool(self.groq_key or self.gemini_key or self.nvidia_key)
 
     def models(self, tier: Tier) -> list[tuple[str, str]]:
         out = []
@@ -122,6 +123,8 @@ class LLMClient:
             out.append(("groq", config.GROQ_MODEL_STRONG if tier == "strong" else config.GROQ_MODEL_FAST))
         if self.gemini_key:
             out.append(("gemini", config.GEMINI_MODEL_STRONG if tier == "strong" else config.GEMINI_MODEL_FAST))
+        if self.nvidia_key:
+            out.append(("nvidia", config.NVIDIA_MODEL_STRONG if tier == "strong" else config.NVIDIA_MODEL_FAST))
         return out
 
     # ------------------------------------------------------------ providers
@@ -155,6 +158,23 @@ class LLMClient:
         u = r.usage_metadata
         return (r.text or "", getattr(u, "prompt_token_count", 0) or 0, getattr(u, "candidates_token_count", 0) or 0)
 
+    def _nvidia_call(self, model: str, system: str, user: str, max_tokens: int) -> tuple[str, int, int]:
+        import requests  # noqa: PLC0415
+        r = requests.post(
+            f"{config.NVIDIA_BASE_URL}/chat/completions",
+            headers={"Authorization": f"Bearer {self.nvidia_key}", "Accept": "application/json"},
+            json={"model": model, "temperature": 0.2, "max_tokens": max_tokens,
+                  "messages": [{"role": "system", "content": system + "\nRespond with one JSON object only."},
+                               {"role": "user", "content": user}]},
+            timeout=config.LLM_TIMEOUT_S,
+        )
+        if r.status_code >= 400:
+            raise RuntimeError(f"NVIDIA HTTP {r.status_code}: {r.text[:120]}")
+        j = r.json()
+        u = j.get("usage") or {}
+        return (j["choices"][0]["message"].get("content") or "", int(u.get("prompt_tokens", 0)),
+                int(u.get("completion_tokens", 0)))
+
     # ------------------------------------------------------------ main entry
     def complete_json(self, step: str, system: str, user: str, tier: Tier = "strong",
                       max_tokens: int = 1500) -> tuple[dict | None, CallMeta]:
@@ -173,7 +193,7 @@ class LLMClient:
             for attempt in range(config.LLM_MAX_RETRIES):
                 meta.attempts.append(f"{provider}:{model}#{attempt + 1}")
                 try:
-                    fn = self._groq_call if provider == "groq" else self._gemini_call
+                    fn = {"groq": self._groq_call, "gemini": self._gemini_call, "nvidia": self._nvidia_call}[provider]
                     u = user if attempt == 0 else user + "\n\nReturn ONLY one valid JSON object, nothing else."
                     text, tin, tout = fn(model, system, u, max_tokens)
                     meta.tokens_in += tin
@@ -190,8 +210,9 @@ class LLMClient:
                 except Exception as e:  # noqa: BLE001
                     meta.error = f"{type(e).__name__}: {str(e)[:160]}"
                     log.warning("LLM %s %s failed: %s", provider, model, meta.error)
-                    if "rate" in str(e).lower() or "429" in str(e):
-                        time.sleep(1.5)
+                    if "429" in str(e) or "rate limit" in str(e).lower() or "quota" in str(e).lower() \
+                            or "resource_exhausted" in str(e).lower():
+                        break  # rate-limited: move straight to the next provider
         meta.ms = int((time.time() - t0) * 1000)
         return None, meta
 
