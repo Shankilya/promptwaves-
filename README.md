@@ -12,7 +12,7 @@ Built for **PromptWaves by jsmyn.labs** (Dec 2026).
 
 For a chosen NSE stock, Signal Desk:
 
-1. pulls the **live price**, a 6-month price window and **live news** at runtime. The repo contains no static historical dataset;
+1. pulls the **live price**, a 6-month window and **live news** at runtime. The repo contains no static historical dataset;
 2. screens every document through a **4-stage Gatekeeper**, which quarantines prompt injections and hidden text and keeps rumours, uncorroborated material claims and coordinated hype out of the debate;
 3. runs a **Bull vs Bear vs Quant debate** (with a rebuttal round) using only verified, passage-cited evidence;
 4. has a **Judge** adjust a code-computed **momentum prior** by at most ±15 percentage points. Example output: *"46% probability to beat NIFTY 50 over the next 4 weeks"*;
