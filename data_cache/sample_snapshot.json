@@ -1,0 +1,5 @@
+{
+  "ticker": "RELIANCE.NS",
+  "company_name": "Reliance Industries",
+  "note": "Sample fallback snapshot schema; live runtime snapshots are generated automatically in data_cache/."
+}
