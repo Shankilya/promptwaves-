@@ -1,0 +1,11 @@
+{
+  "ticker": "RELIANCE.NS",
+  "price": 1324.9,
+  "prev_close": 1323.0,
+  "change_pct": 0.14,
+  "currency": "INR",
+  "timestamp_ist": "09 Dec 2026 19:28 IST",
+  "source": "yfinance (Yahoo Finance)",
+  "is_stale_fallback": false,
+  "note": "Sample schema for disk fallback snapshot (live data is fetched at runtime)."
+}
