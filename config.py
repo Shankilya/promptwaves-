@@ -103,7 +103,9 @@ STRESS_SCENARIOS: list[dict] = [
 ]
 
 # ---------------------------------------------------------------- LLM
-LLM_TIMEOUT_S = 30
+LLM_TIMEOUT_S = 20
+LLM_CALL_BUDGET_S = 25      # stop trying further providers for one call after this long
+LLM_SHORT_WAIT_S = 3.0      # a 429 asking to wait this long or less is waited out, then retried
 LLM_MAX_RETRIES = 2
 # Groq primary
 GROQ_MODEL_STRONG = "openai/gpt-oss-120b"   # debate, judge, extractor
@@ -116,6 +118,21 @@ GEMINI_MODEL_FAST = "gemini-3.5-flash-lite"
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 NVIDIA_MODEL_STRONG = "mistralai/mistral-large-4-1t-a52b"
 NVIDIA_MODEL_FAST = "nvidia/nemotron-3.5-lightning-30b-a3b"
+
+# Fallback chain per tier, tried in order (provider order Groq -> Gemini -> NVIDIA is kept).
+# Measured 9 Dec 2026: Groq allows 8,000 tokens/min per model and one analysis needs ~20-25k, so the strong
+# tier must spill over; gemini-3.8-flash and mistral-large-4 took >30 s on a 1.7k-token prompt, so the fast
+# models of each provider are tried before the slow ones.
+LLM_CHAIN: dict[str, list[tuple[str, str]]] = {
+    "strong": [("groq", GROQ_MODEL_STRONG), ("groq", GROQ_MODEL_FAST), ("gemini", GEMINI_MODEL_FAST),
+               ("gemini", GEMINI_MODEL_STRONG), ("nvidia", NVIDIA_MODEL_FAST), ("nvidia", NVIDIA_MODEL_STRONG)],
+    "fast": [("groq", GROQ_MODEL_FAST), ("gemini", GEMINI_MODEL_FAST), ("groq", GROQ_MODEL_STRONG),
+             ("nvidia", NVIDIA_MODEL_FAST)],
+    # "alt": strong-quality work started on a different rate-limit bucket, so parallel debate calls
+    # don't all hit the same Groq model's 8k tokens/min at once
+    "alt": [("groq", GROQ_MODEL_FAST), ("groq", GROQ_MODEL_STRONG), ("gemini", GEMINI_MODEL_FAST),
+            ("gemini", GEMINI_MODEL_STRONG), ("nvidia", NVIDIA_MODEL_FAST), ("nvidia", NVIDIA_MODEL_STRONG)],
+}
 # USD per 1M tokens (input, output); Gemini prices to be confirmed in Phase 3
 MODEL_PRICES_USD: dict[str, tuple[float, float]] = {
     GROQ_MODEL_STRONG: (0.33, 0.71),

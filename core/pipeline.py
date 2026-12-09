@@ -67,6 +67,17 @@ def ensure_live(fs: FeedStore, ticker: str) -> None:
         fs.add_many(news.get_macro_news())
 
 
+def _allowed_numbers(ctx: AgentContext, prior: float, final: float, adj: float) -> set[float]:
+    allowed: set[float] = set()
+    for _, p in ctx.passages:
+        allowed |= citations.numbers(p.text)
+    for v in (prior, final):
+        allowed |= {round(v * 100, 4), float(round(v * 100)), round(v * 100, 1), round(100 - v * 100, 1),
+                    float(round(100 - v * 100))}
+    allowed |= {abs(round(adj, 1)), float(abs(round(adj))), 100.0, 50.0, 4.0, 20.0, 15.0}
+    return allowed
+
+
 def run_analysis(ticker: str, fs: FeedStore, llm: LLMClient | None = None,
                  progress: Progress | None = None, log: bool = True,
                  classifier: LLMClassifier | None = None, new_doc_ids: list[str] | None = None,
@@ -123,7 +134,10 @@ def run_analysis(ticker: str, fs: FeedStore, llm: LLMClient | None = None,
 
     ctx: AgentContext = build_context(ticker, docs)
     ctx.calls = calls
-    verify = lambda cl: citations.verify_claims(cl, docs)  # noqa: E731
+    # Claims may only cite this stock's own documents or market-wide ones (plus every quarantined doc for the
+    # echo check): a verified passage about another stock is not evidence for this one.
+    scoped = [d for d in docs if d.ticker in (ticker, None) or d.status == "quarantined"]
+    verify = lambda cl: citations.verify_claims(cl, scoped)  # noqa: E731
     all_dropped: list[dict] = []
     total = kept_n = 0
 
@@ -142,7 +156,11 @@ def run_analysis(ticker: str, fs: FeedStore, llm: LLMClient | None = None,
     say("Extracting cited claims")
     pool: list[Claim] = []
     with tr.step("extract", calls) as s:
-        pool = keep("extractor", extractor.extract(ctx, llm)) if llm.available else []
+        if llm.available:
+            try:
+                pool = keep("extractor", extractor.extract(ctx, llm))
+            except Exception as e:  # noqa: BLE001 - fall through to deterministic claims
+                s.note = f"extractor error: {type(e).__name__}"
         if not pool:
             pool = keep("extractor (deterministic)", extractor.metric_claims(ctx, metrics))
             if llm.available:
@@ -153,9 +171,19 @@ def run_analysis(ticker: str, fs: FeedStore, llm: LLMClient | None = None,
     args: dict[str, Argument] = {}
     with tr.step("debate", calls) as s:
         if llm.available:
-            args = debate_mod.run_debate(ctx, pool, llm, keep)
-            for name, a in args.items():
-                a.rebuttal = keep(f"{name} rebuttal", a.rebuttal)
+            try:
+                args = debate_mod.run_debate(ctx, pool, llm, keep)
+                for name, a in args.items():
+                    a.rebuttal = keep(f"{name} rebuttal", a.rebuttal)
+            except Exception:  # noqa: BLE001 - fall through to the deterministic quant view
+                args = {}
+        # An agent whose LLM call failed (rate limits) still gets a column: the already-verified pool claims for
+        # its side, labelled as such. Nothing new is generated, so nothing new needs checking.
+        for role in ("bull", "bear"):
+            a = args.get(role)
+            side = [c for c in pool if c.stance == role][:3]
+            if a is not None and not a.points and side:
+                a.points, a.fallback = side, True
         if not args or not any(a.points for a in args.values()):
             args = {"quant": Argument(agent="quant", points=[c for c in pool if c.passage_id.split(":")[0] in
                                                              {d.id for d, _ in ctx.metric_passages}])}
@@ -185,6 +213,15 @@ def run_analysis(ticker: str, fs: FeedStore, llm: LLMClient | None = None,
         final, adj, direction = forecast.combine(prior, jo.adjustment_pp, len(reasons))
         if jo.ok and jo.adjustment_pp and not reasons:
             notices.append("Judge adjustment set to 0: none of its reasons survived citation checks.")
+        # LLM free text may only use numbers that exist in the evidence or in the code-computed forecast.
+        allowed = _allowed_numbers(ctx, prior, final, adj)
+        jo.thesis, n1 = citations.strip_unsupported(jo.thesis, allowed)
+        jo.confidence_note, n2 = citations.strip_unsupported(jo.confidence_note, allowed)
+        wwcm = [x for x in jo.what_would_change_my_mind if not citations.unsupported_numbers(x, allowed)]
+        n3 = len(jo.what_would_change_my_mind) - len(wwcm)
+        jo.what_would_change_my_mind = wwcm
+        if n1 + n2 + n3:
+            notices.append(f"Removed {n1 + n2 + n3} judge sentence(s) with numbers not found in the evidence.")
         s.note = f"{kept_n}/{total} claims verified"
 
     thesis = jo.thesis or ("Momentum prior only: no LLM judgement available." if not llm.available
@@ -202,6 +239,9 @@ def run_analysis(ticker: str, fs: FeedStore, llm: LLMClient | None = None,
     with tr.step("explain", calls) as s:
         if llm.available:
             summary_text, wrong = explainer.explain(ctx, f, reasons, llm)
+            if explainer.has_unsupported_numbers(summary_text, wrong, f, reasons):
+                summary_text, wrong = explainer.fallback_summary(f, reasons), explainer.fallback_risks()
+                s.status, s.note = "fallback", "LLM summary used numbers not in the forecast/evidence"
         else:
             s.status = "skipped"
 

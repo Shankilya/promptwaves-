@@ -14,6 +14,7 @@ from models import Document, Passage, SourceType
 
 _SENT = re.compile(r"(?<=[.!?।])\s+(?=[\"'(\[A-Z0-9ऀ-ॿ₹@#])")
 MAX_SENTENCES = 3
+MAX_SUBMITTED_CHARS = 20_000
 
 
 def split_passages(doc_id: str, text: str) -> list[Passage]:
@@ -53,6 +54,8 @@ class FeedStore:
         """Entry point for user-submitted items. Tier comes from source type; a
         claimed tier is still subject to corroboration in the gatekeeper."""
         now = datetime.now(config.IST)
+        if len(text) > MAX_SUBMITTED_CHARS:  # the whole stored text is still screened by the gatekeeper
+            text = text[:MAX_SUBMITTED_CHARS]
         return self.add(Document(
             ticker=ticker, title=title, text=text, source_name=source_name, source_type=source_type,
             url=url or None, published_at=published_at or now, fetched_at=now,
@@ -86,5 +89,5 @@ class FeedStore:
         return None
 
     def reset(self) -> None:
+        """Drop all documents. IDs keep counting up so an old D7 can never be confused with a new D7."""
         self.docs.clear()
-        self._next = 1

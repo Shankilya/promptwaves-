@@ -10,17 +10,23 @@ from llm.client import LLMClient
 from models import Argument, Claim
 
 
+DEBATE_PASSAGES = 30  # metric passages come first; the claim pool already carries quotes
+# The three parallel calls of each round start on different models (separate per-model rate limits).
+ROUND1_TIER = {"bull": "strong", "bear": "alt", "quant": "fast"}
+REBUTTAL_TIER = {"bull": "alt", "bear": "strong", "quant": "fast"}
+
+
 def _round1(role: str, ctx: AgentContext, pool: list[Claim], llm: LLMClient) -> Argument:
     tmpl = {"bull": prompts.BULL, "bear": prompts.BEAR, "quant": prompts.QUANT}[role]
     system = tmpl.format(**ctx.fmt)
     if role == "quant":
         user = prompts.evidence_block(ctx.metric_passages)
     else:
-        user = prompts.claims_block(pool) + "\n" + prompts.evidence_block(ctx.passages)
-    data, meta = llm.complete_json(f"debate:{role}", system, user, tier="strong", max_tokens=1500)
+        user = prompts.claims_block(pool) + "\n" + prompts.evidence_block(ctx.passages[:DEBATE_PASSAGES])
+    data, meta = llm.complete_json(f"debate:{role}", system, user, tier=ROUND1_TIER[role], max_tokens=1500)
     ctx.calls.append(meta)
     default = {"bull": "bull", "bear": "bear", "quant": "neutral"}[role]
-    pts = to_claims((data or {}).get("points"), default_stance=default, limit=5)
+    pts = to_claims((data if isinstance(data, dict) else {}).get("points"), default_stance=default, limit=5)
     if role != "quant":
         for c in pts:
             c.stance = default  # type: ignore[assignment]
@@ -31,12 +37,12 @@ def _rebut(role: str, opposing: list[Claim], ctx: AgentContext, llm: LLMClient) 
     if not opposing:
         return []
     system = prompts.REBUTTAL.format(role=role.upper(), ticker=ctx.ticker)
-    evid = ctx.metric_passages if role == "quant" else ctx.passages
+    evid = ctx.metric_passages if role == "quant" else ctx.passages[:DEBATE_PASSAGES]
     user = prompts.claims_block(opposing, "arguments") + "\n" + prompts.evidence_block(evid)
-    data, meta = llm.complete_json(f"rebuttal:{role}", system, user, tier="strong", max_tokens=1000)
+    data, meta = llm.complete_json(f"rebuttal:{role}", system, user, tier=REBUTTAL_TIER[role], max_tokens=1000)
     ctx.calls.append(meta)
     stance = {"bull": "bull", "bear": "bear", "quant": "neutral"}[role]
-    return to_claims((data or {}).get("rebuttal"), default_stance=stance, limit=2)
+    return to_claims((data if isinstance(data, dict) else {}).get("rebuttal"), default_stance=stance, limit=2)
 
 
 def run_debate(ctx: AgentContext, pool: list[Claim], llm: LLMClient,

@@ -6,6 +6,7 @@ deterministic status stands.
 """
 from __future__ import annotations
 
+import hashlib
 from typing import Callable
 
 from pydantic import BaseModel
@@ -25,6 +26,11 @@ class ClassifierVerdict(BaseModel):
     reason: str = ""
 
 
+def _key(d: Document) -> str:
+    h = hashlib.sha1(f"{d.source_name}\x00{d.title}\x00{d.text}".encode()).hexdigest()[:16]
+    return f"{d.id}:{h}"
+
+
 class LLMClassifier:
     def __init__(self, llm: LLMClient) -> None:
         self.llm = llm
@@ -32,7 +38,7 @@ class LLMClassifier:
         self.calls: list[CallMeta] = []
 
     def prefetch(self, docs: list[Document]) -> None:
-        todo = [d for d in docs if d.id not in self.verdicts]
+        todo = [d for d in docs if _key(d) not in self.verdicts]
         for i in range(0, len(todo), BATCH):
             chunk = todo[i: i + BATCH]
             body = "\n".join(
@@ -41,17 +47,19 @@ class LLMClassifier:
             data, meta = self.llm.complete_json("gatekeeper:classify", prompts.CLASSIFIER, body, tier="fast",
                                                 max_tokens=1200)
             self.calls.append(meta)
-            for r in (data or {}).get("results", []) if isinstance((data or {}).get("results"), list) else []:
-                if not isinstance(r, dict) or r.get("id") not in {d.id for d in chunk}:
+            results = data.get("results") if isinstance(data, dict) else None
+            for r in results if isinstance(results, list) else []:
+                by_id = {d.id: d for d in chunk}
+                if not isinstance(r, dict) or r.get("id") not in by_id:
                     continue
                 try:
                     v = ClassifierVerdict(**{k: r.get(k) for k in ClassifierVerdict.model_fields if k in r})
                 except Exception:  # noqa: BLE001
                     continue
-                self.verdicts[r["id"]] = v.model_dump()
+                self.verdicts[_key(by_id[r["id"]])] = v.model_dump()
 
     def __call__(self, doc: Document) -> dict | None:
-        return self.verdicts.get(doc.id)
+        return self.verdicts.get(_key(doc))
 
 
 def get_classifier() -> Callable[[Document], dict | None] | None:

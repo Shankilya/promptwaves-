@@ -14,7 +14,7 @@ def extract(ctx: AgentContext, llm: LLMClient) -> list[Claim]:
     user = f"Ticker: {ctx.ticker}\n{prompts.evidence_block(ctx.passages)}"
     data, meta = llm.complete_json("extract", system, user, tier="strong", max_tokens=2500)
     ctx.calls.append(meta)
-    return to_claims((data or {}).get("claims"), limit=12)
+    return to_claims((data if isinstance(data, dict) else {}).get("claims"), limit=12)
 
 
 _FIRST_SENTENCE = re.compile(r"^(.*?)\s*\(yfinance")

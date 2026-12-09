@@ -1,7 +1,6 @@
 """Forecast maths (code, not LLM): momentum prior, bounded combination, forecast log, Brier score."""
 from __future__ import annotations
 
-import json
 import math
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -30,7 +29,13 @@ def momentum_prior(m: Metrics) -> tuple[float, dict[str, float]]:
 
 def combine(prior: float, adjustment_pp: float, n_cited_reasons: int) -> tuple[float, float, str]:
     """Bounded judge adjustment. No verified cited reasons -> adjustment forced to 0."""
-    adj = max(-config.ADJ_LIMIT_PP, min(config.ADJ_LIMIT_PP, float(adjustment_pp or 0)))
+    try:
+        adj = float(adjustment_pp or 0)
+    except (TypeError, ValueError):
+        adj = 0.0
+    if not math.isfinite(adj):
+        adj = 0.0
+    adj = max(-config.ADJ_LIMIT_PP, min(config.ADJ_LIMIT_PP, adj))
     if n_cited_reasons == 0:
         adj = 0.0
     lo, hi = config.FINAL_CLAMP
@@ -46,7 +51,8 @@ def resolve_date(f: Forecast) -> datetime:
     return f.created_at + timedelta(days=round(f.horizon_days * 7 / 5))
 
 
-def log_forecast(f: Forecast, path: Path = LOG_PATH) -> None:
+def log_forecast(f: Forecast, path: Path | None = None) -> None:
+    path = path or LOG_PATH
     try:
         with path.open("a", encoding="utf-8") as fh:
             fh.write(f.model_dump_json() + "\n")
@@ -54,7 +60,8 @@ def log_forecast(f: Forecast, path: Path = LOG_PATH) -> None:
         pass  # read-only filesystem on some hosts: logging is best-effort
 
 
-def load_log(path: Path = LOG_PATH) -> list[Forecast]:
+def load_log(path: Path | None = None) -> list[Forecast]:
+    path = path or LOG_PATH
     if not path.exists():
         return []
     out = []
@@ -67,7 +74,7 @@ def load_log(path: Path = LOG_PATH) -> list[Forecast]:
 
 
 def resolve_and_score(price_on: Callable[[str, datetime], float | None], now: datetime | None = None,
-                      path: Path = LOG_PATH) -> dict:
+                      path: Path | None = None) -> dict:
     """Brier score over forecasts whose horizon has passed.
 
     outcome = 1 if stock return > benchmark return between forecast and resolve date.

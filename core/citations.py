@@ -31,9 +31,14 @@ def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", s)).strip().lower()
 
 
+_DASHES = re.compile("[‐‑‒–—―−﹣－]")
+
+
 def numbers(text: str) -> set[float]:
-    """Numeric values in text, sign-insensitive, commas removed (₹1,500 == 1500)."""
-    t = _LABELS.sub(" ", _CITE_CHIP.sub(" ", unicodedata.normalize("NFKC", text)))
+    """Numeric values in text, sign-insensitive, commas removed (₹1,500 == 1500).
+    Unicode dashes are normalised first so '6‑month' is recognised as a label, not the number 6."""
+    t = _DASHES.sub("-", unicodedata.normalize("NFKC", text))
+    t = _LABELS.sub(" ", _CITE_CHIP.sub(" ", t))
     out: set[float] = set()
     for m in _NUM.finditer(t):
         raw = m.group().replace(",", "").replace("−", "-").lstrip("+-")
@@ -41,6 +46,17 @@ def numbers(text: str) -> set[float]:
             out.add(round(float(raw), 4))
         except ValueError:
             continue
+    return out
+
+
+def _date_numbers(d: Document) -> set[float]:
+    """The source's own publication date is part of the citation (day and year may be quoted)."""
+    if not d.published_at:
+        return set()
+    import config  # noqa: PLC0415
+    out: set[float] = set()
+    for dt in (d.published_at, d.published_at.astimezone(config.IST)):
+        out |= {float(dt.day), float(dt.year)}
     return out
 
 
@@ -57,7 +73,7 @@ def check_claim(claim: Claim, passages: dict[str, tuple[Document, Passage]],
     if len(q) < 4 or fuzz.partial_ratio(q, _norm(p.text)) < QUOTE_MIN_RATIO:
         c.fail_reason = "QUOTE_MISMATCH"
         return c
-    missing = numbers(c.text) - numbers(p.text)
+    missing = numbers(c.text) - numbers(p.text) - _date_numbers(hit[0])
     if missing:
         c.fail_reason = f"UNSUPPORTED_NUMBER ({', '.join(f'{x:g}' for x in sorted(missing))})"
         return c
@@ -82,6 +98,20 @@ def verify_claims(claims: list[Claim], docs: list[Document]) -> tuple[list[Claim
         r = check_claim(c, idx, quarantined)
         (kept if r.verified else dropped).append(r)
     return kept, dropped
+
+
+_SENTENCE = re.compile(r"(?<=[.!?।])\s+")
+
+
+def unsupported_numbers(text: str, allowed: set[float]) -> set[float]:
+    return numbers(text) - allowed
+
+
+def strip_unsupported(text: str, allowed: set[float]) -> tuple[str, int]:
+    """Drop sentences of LLM free text that contain numbers not found in the evidence. -> (text, n_dropped)"""
+    parts = [s for s in _SENTENCE.split(text or "") if s.strip()]
+    kept = [s for s in parts if not unsupported_numbers(s, allowed)]
+    return " ".join(kept), len(parts) - len(kept)
 
 
 def integrity(kept: int, total: int) -> float:

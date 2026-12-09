@@ -75,7 +75,15 @@ All model IDs live in [`config.py`](config.py) and nowhere else.
 | Extractor, debate, judge | `openai/gpt-oss-120b` | `gemini-3.8-flash` | `mistralai/mistral-large-4-1t-a52b` |
 | Gatekeeper classifier, explainer, translation | `openai/gpt-oss-20b` | `gemini-3.5-flash-lite` | `nvidia/nemotron-3.5-lightning-30b-a3b` |
 
-Providers are tried in order. A rate-limit or quota error (HTTP 429) skips straight to the next provider. If no key is set or every provider fails, the app still renders the metrics, Gatekeeper and momentum prior, with a clear "LLM unavailable" notice.
+Providers are tried in order (Groq → Gemini → NVIDIA), and within each provider the fast model is tried before the slow one. This order was measured on 9 Dec 2026: Groq's free tier allows 8,000 tokens per minute per model while one analysis needs about 20–25k, and `gemini-3.8-flash` and `mistral-large-4` took over 30 s on a 1.7k-token prompt.
+
+- A 429 that asks for a wait of 3 s or less is waited out on the same model. Otherwise that model rests for the hinted time.
+- A bad key (401/403) disables that provider until the keys change.
+- A timeout or 5xx error moves straight to the next model, and each call has a 25 s budget.
+- The three parallel debate agents start on different models, so they don't share one rate limit.
+- Any model's cached answer for the same prompt is reused first, so a fake shock that adds no evidence reproduces the earlier forecast exactly.
+- If a Bull or Bear agent still fails, its column shows that side's already-verified evidence-pool claims, clearly labelled.
+- Keys pasted into `.env` are picked up on the next page interaction, without a restart. If no key is set or every provider fails, the app still renders the metrics, Gatekeeper and momentum prior, with a clear "LLM unavailable" notice.
 
 ## AI coding assistant disclosure
 
@@ -171,7 +179,7 @@ python -m venv .venv && . .venv/bin/activate     # Windows: .venv\Scripts\activa
 pip install -r requirements.txt
 cp .env.example .env                              # add GROQ_API_KEY / GEMINI_API_KEY / NVIDIA_API_KEY
 streamlit run app.py
-pytest -q                                         # 283 tests
+pytest -q                                         # 312 tests
 python scripts/run_evals.py                       # writes evals/results.json
 ```
 
@@ -193,6 +201,8 @@ Backup: a Hugging Face Space (Streamlit SDK) with the same files and the keys as
 - Without an LLM key, verified news cannot move the forecast; only the judge adjusts the prior.
 - The universe is 8 large-cap NIFTY stocks. The forecast log lives on the app's disk, so a Streamlit Cloud restart clears it.
 - The architecture diagram in the Method tab loads Mermaid from a CDN; its source is also shown as text.
+- On free API tiers a full run takes about 35–80 s, depending on rate limits (the 25 s target is met only with spare quota). Gemini and NVIDIA calls are not priced in the cost meter, which counts Groq only.
+- Free-text LLM output (judge thesis, explainer) is filtered: sentences with numbers not found in the evidence or the code-computed forecast are removed.
 
 ## Disclaimer
 

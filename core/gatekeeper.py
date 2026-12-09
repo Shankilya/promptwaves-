@@ -273,6 +273,9 @@ def stage_c(docs: list[Document]) -> None:
             ))
 
 
+HYPE_COMPARE_CHARS = 2000
+
+
 def stage_c_extras(docs: list[Document], now: datetime) -> None:
     """Hype language, coordinated near-duplicate hype, staleness, low-trust social/user posts."""
     for d in docs:
@@ -296,7 +299,8 @@ def stage_c_extras(docs: list[Document], now: datetime) -> None:
 
     # coordinated hype: >=3 tier-3 docs, pairwise token_set_ratio >= 80, within 24h
     t3 = [d for d in docs if d.trust_tier >= 3 and d.source_type != "market_data"]
-    texts = {d.id: normalise(f"{d.title}. {d.text}").text for d in t3}
+    # hype posts are short; comparing a bounded prefix keeps this O(n^2 * 2k) even for pasted novels
+    texts = {d.id: normalise(f"{d.title}. {d.text}").text[:HYPE_COMPARE_CHARS] for d in t3}
     sim: dict[str, set[str]] = {d.id: set() for d in t3}
     for a, b in combinations(t3, 2):
         if abs(_ts(a) - _ts(b)) <= timedelta(hours=24) and fuzz.token_set_ratio(texts[a.id], texts[b.id]) >= 80:

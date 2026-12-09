@@ -24,7 +24,7 @@ from llm.client import get_client
 from models import Claim, Document, RunResult
 from shocks import load_presets
 
-load_dotenv()
+load_dotenv(override=True)  # re-read on every rerun so keys pasted into .env apply without a restart
 logging.basicConfig(level=logging.INFO)
 st.set_page_config(page_title=config.APP_NAME, page_icon="📡", layout="wide")
 
@@ -41,8 +41,9 @@ def feed() -> FeedStore:
 
 def session_classifier() -> LLMClassifier | None:
     """One classifier per session so LLM verdicts persist across re-screens."""
-    if "classifier" not in st.session_state:
-        llm = get_client()
+    llm = get_client()
+    clf = st.session_state.get("classifier")
+    if clf is None or clf.llm is not llm:  # first use, or keys changed since
         st.session_state.classifier = LLMClassifier(llm) if llm.available else None
     return st.session_state.classifier
 
@@ -210,8 +211,11 @@ def render_result(r: RunResult) -> None:
             st.markdown(f"**{titles[role]}**")
             a = r.arguments.get(role)
             if not a or not a.points:
-                st.caption("No verified points.")
+                st.caption("No verified points for this side.")
                 continue
+            if a.fallback:
+                st.caption("⚠ Agent unavailable (LLM rate limit). Showing the verified evidence-pool claims for "
+                           "this side instead.")
             for i, c in enumerate(a.points):
                 claim_row(c, f"{role}{i}")
             if a.rebuttal:
@@ -317,7 +321,10 @@ def analyze_tab() -> None:
         news._CACHE.clear()
         feed().reset()
         st.session_state.loaded = set()
-        st.session_state.runs = {}  # passage IDs change after a refresh
+        # everything derived from the old feed refers to passages that no longer exist
+        st.session_state.runs = {}
+        for k in ("baseline_runs", "shock_diff", "portfolio", "prev_portfolio", "i18n_cache", "last_run"):
+            st.session_state.pop(k, None)
 
     try:
         q = market.get_live_quote(ticker)
@@ -606,6 +613,7 @@ def run_shock(label: str, items: list[dict], target: str) -> None:
             if target not in runs:
                 status.write(f"• No earlier forecast for {target}: running the 'before' analysis first")
                 runs[target] = pipeline.run_analysis(target, feed(), llm=llm, classifier=session_classifier())
+                record_run(runs[target], "analysis (before shock)")
             baseline.setdefault(target, runs[target])
             before = runs[target]
             rebuild_portfolio()  # make sure the 'before' book includes every forecast, incl. the one just run
@@ -616,6 +624,7 @@ def run_shock(label: str, items: list[dict], target: str) -> None:
             status.write("• Re-running the desk (market data frozen at the 'before' snapshot)")
             after = pipeline.run_analysis(target, feed(), llm=llm, classifier=session_classifier(),
                                           new_doc_ids=[d.id for d in added], metrics_override=before.metrics,
+                                          log=False,  # what-if runs are not real forecasts: keep them out of Brier
                                           progress=lambda s: status.write(f"  · {s}"))
             runs[target] = after
             record_run(after, f"shock: {label}")
@@ -717,7 +726,7 @@ def shock_tab() -> None:
     with st.expander("✍️ Add your own item", expanded=False):
         with st.form("shock_form"):
             title = st.text_input("Title")
-            text = st.text_area("Text", height=140)
+            text = st.text_area("Text", height=140, max_chars=20_000)
             c1, c2 = st.columns(2)
             stype = c1.selectbox("Source type", SHOCK_SOURCE_TYPES,
                                  help="A claimed type is still checked: unknown domains are capped at tier 3 and "

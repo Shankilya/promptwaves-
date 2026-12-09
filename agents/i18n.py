@@ -67,7 +67,7 @@ def preserved(src: str, out: str) -> bool:
     """Every citation chip and every number in the English text must survive translation unchanged."""
     if sorted(_CHIP.findall(src)) != sorted(_CHIP.findall(out)):
         return False
-    return set(_NUM.findall(src)) <= set(_NUM.findall(out))
+    return set(_NUM.findall(src)) == set(_NUM.findall(out))
 
 
 def translate(summary: str, wrong: list[str], lang: str, llm: LLMClient) -> tuple[dict | None, CallMeta]:
@@ -75,9 +75,10 @@ def translate(summary: str, wrong: list[str], lang: str, llm: LLMClient) -> tupl
                                                      ensure_ascii=False)) + "\n</evidence>"
     data, meta = llm.complete_json(f"translate:{lang}", prompts.TRANSLATE.format(language=LANGS[lang]), user,
                                    tier="fast", max_tokens=1500)
-    if not data or not isinstance(data.get("summary"), str):
+    if not isinstance(data, dict) or not isinstance(data.get("summary"), str):
         return None, meta
-    w = [str(x) for x in (data.get("what_could_go_wrong") or [])][:2]
+    raw = data.get("what_could_go_wrong")
+    w = [str(x) for x in raw if isinstance(x, str) and x.strip()][:2] if isinstance(raw, list) else []
     src = summary + " " + " ".join(wrong)
     out = data["summary"] + " " + " ".join(w)
     if not preserved(src, out) or len(w) != len(wrong):

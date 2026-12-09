@@ -61,6 +61,7 @@ class Argument(BaseModel):
     agent: str
     points: list[Claim] = Field(default_factory=list)
     rebuttal: list[Claim] = Field(default_factory=list)
+    fallback: bool = False  # agent's LLM call failed: points are verified evidence-pool claims for this side
 
 
 class Forecast(BaseModel):

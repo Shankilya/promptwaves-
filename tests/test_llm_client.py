@@ -26,7 +26,8 @@ def test_falls_through_to_nvidia_when_gemini_rate_limited(monkeypatch):
     monkeypatch.setattr(c, "_nvidia_call", lambda *a: (calls.append("nvidia") or '{"ok": true}', 10, 5))
     data, meta = c.complete_json("t", "sys", "user-unique-1")
     assert data == {"ok": True} and meta.provider == "nvidia"
-    assert calls == ["groq", "groq", "gemini", "nvidia"]  # gemini 429 is not retried
+    # each model is tried once (no same-model retry on 503/429); fast models before slow ones
+    assert calls == ["groq", "groq", "gemini", "gemini", "nvidia"]
 
 
 def test_no_keys_returns_none(monkeypatch):

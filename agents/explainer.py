@@ -23,10 +23,24 @@ def explain(ctx: AgentContext, f: Forecast, reasons: list[Claim], llm: LLMClient
     user = "<evidence>\n" + prompts.esc(json.dumps(_facts(f, reasons), ensure_ascii=False)) + "\n</evidence>"
     data, meta = llm.complete_json("explain", prompts.EXPLAINER, user, tier="fast", max_tokens=800)
     ctx.calls.append(meta)
-    if data and isinstance(data.get("summary"), str):
-        wrong = [str(x) for x in (data.get("what_could_go_wrong") or [])][:2]
+    if isinstance(data, dict) and isinstance(data.get("summary"), str) and data["summary"].strip():
+        raw = data.get("what_could_go_wrong")
+        wrong = [x for x in raw if isinstance(x, str) and x.strip()][:2] if isinstance(raw, list) else []
         return data["summary"], wrong or fallback_risks()
     return fallback_summary(f, reasons), fallback_risks()
+
+
+def has_unsupported_numbers(summary: str, wrong: list[str], f: Forecast, reasons: list[Claim]) -> bool:
+    """The explainer may only restate numbers it was given (probability, its complement, the reasons)."""
+    from core.citations import numbers  # noqa: PLC0415
+    n = round(f.final_p * 100)
+    allowed = {float(n), float(100 - n), round(f.final_p * 100, 1), 100.0, 50.0, 4.0, 20.0}
+    for c in reasons:
+        allowed |= numbers(c.text)
+    for t in [f.thesis, *f.what_would_change_my_mind]:  # already filtered against the evidence by the pipeline
+        allowed |= numbers(t)
+    text = summary + " " + " ".join(wrong)
+    return bool(numbers(text) - allowed) or float(n) not in numbers(summary)
 
 
 def fallback_summary(f: Forecast, reasons: list[Claim]) -> str:
