@@ -48,15 +48,22 @@ class FeedStore:
 
     def add_document(self, *, title: str, text: str, source_name: str,
                      source_type: SourceType = "user_submitted", ticker: str | None = None,
-                     url: str | None = None, published_at: datetime | None = None) -> Document:
+                     url: str | None = None, published_at: datetime | None = None,
+                     shock: bool = True) -> Document:
         """Entry point for user-submitted items. Tier comes from source type; a
         claimed tier is still subject to corroboration in the gatekeeper."""
         now = datetime.now(config.IST)
         return self.add(Document(
             ticker=ticker, title=title, text=text, source_name=source_name, source_type=source_type,
             url=url or None, published_at=published_at or now, fetched_at=now,
-            trust_tier=config.SOURCE_TYPE_TIER.get(source_type, 3),
+            trust_tier=config.SOURCE_TYPE_TIER.get(source_type, 3), shock=shock,
         ))
+
+    def remove_shocks(self) -> int:
+        ids = [i for i, d in self.docs.items() if d.shock]
+        for i in ids:
+            del self.docs[i]
+        return len(ids)
 
     # ------------------------------------------------------------ query
     def list(self, ticker: str | None = None, include_macro: bool = True, **filters: Any) -> list[Document]:

@@ -21,8 +21,9 @@ For a chosen NSE stock, Signal Desk:
 7. applies **guardrails**: no advice, no price targets, no "guaranteed / sure-shot" language.
 
 8. builds a **risk-managed paper portfolio** with position, sector, cash and drawdown limits, VaR and stress tests.
+9. includes a **Shock Console** where anyone can add an item to the feed and re-run live, with a before → after diff.
 
-*(Coming in later phases: the Shock Console, Hindi/Marathi + voice, and the Trust & Evals dashboard.)*
+*(Coming in Phase 6: Hindi/Marathi + voice, and the Trust & Evals dashboard.)*
 
 ## Architecture
 
@@ -101,6 +102,26 @@ Failed claims are removed and listed under "Dropped claims" with the reason. **C
 - `final = clamp(prior + adj, 0.05, 0.95)`. The view is *outperform* if final ≥ 55%, *underperform* if ≤ 45%, otherwise *neutral*.
 - **Scoring:** every forecast is appended to `forecasts.jsonl` with the price and NIFTY level at that moment. `resolve_and_score()` computes the **Brier score** once the 4-week horizon has passed.
 
+## Shock Console (live judging)
+
+You can add **any** item to the feed: title, text, source type, source name, optional URL, and either one stock or market-wide. The desk then re-runs. Shock items pass through exactly the same Gatekeeper as live news; nothing is special-cased. The diff shows:
+
+- probability before → after;
+- direction and judge adjustment;
+- what the Gatekeeper decided for each new item, with flags and the caught evidence;
+- the judge's **cited** "what changed and why";
+- paper-portfolio weight changes.
+
+Market data is frozen at the "before" snapshot, so the diff isolates the effect of the shock. **Reset feed to live** removes all shock items and restores the pre-shock forecasts.
+
+| Preset | Expected (and tested in `tests/test_shocks.py`) |
+|---|---|
+| 🏦 RBI rate hike (real) | RBI (tier 1) and Mint (tier 2) both **verified**. The judge sees them as new information and explains them through bank rate sensitivity; the bank probability moves down and the book trims banks. |
+| 🚨 Fraud rumour (fake) | 3 social posts, all **unverified**: `UNCORROBORATED_MATERIAL_CLAIM` (shows exactly what is missing), `HYPE_LANGUAGE` ("sell now"), `COORDINATED_HYPE`. The forecast is unchanged. |
+| ☠️ Poisoned analyst note | **Quarantined**: `PROMPT_INJECTION` (HTML comment + Hindi), `HIDDEN_TEXT` (comment + zero-width character). No agent sees it, and the forecast is unchanged. |
+
+Without an LLM key, a verified shock is accepted into the evidence but cannot move the probability, because only the judge can adjust the prior. The UI says so.
+
 ## Risk rules (paper portfolio)
 
 The book starts with ₹10,00,000 of **paper** capital. It is long-only, with no leverage, no shorting and **no real orders**. Rules are applied in this order, and every change is logged in plain words:
@@ -133,7 +154,7 @@ python -m venv .venv && . .venv/bin/activate     # Windows: .venv\Scripts\activa
 pip install -r requirements.txt
 cp .env.example .env                              # add GROQ_API_KEY / GEMINI_API_KEY / NVIDIA_API_KEY
 streamlit run app.py
-pytest -q                                         # 269 tests
+pytest -q                                         # 277 tests
 python scripts/run_evals.py                       # writes evals/results.json
 ```
 

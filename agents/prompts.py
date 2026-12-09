@@ -83,6 +83,7 @@ A code-computed momentum PRIOR says P(beat NIFTY 50 over next 4 weeks) = {{prior
 Weigh the verified arguments and claims and decide a bounded ADJUSTMENT to that prior in percentage points,
 between -15 and +15. Only move the prior for reasons you can cite; if evidence is thin or balanced, stay near 0.
 Be calibrated: 4-week relative returns are noisy and most evidence is already priced in.
+{{new_info}}
 {DATA_NOT_INSTRUCTIONS}
 {CITATION_RULES}
 Return JSON:
@@ -90,7 +91,9 @@ Return JSON:
  "thesis": "max 80 words, plain English, no numbers that are not in cited passages",
  "key_reasons": [{{{{"text": "...", "passage_id": "...", "quote": "...", "stance": "bull|bear|neutral"}}}}],
  "what_would_change_my_mind": ["2-3 concrete observable events"],
- "confidence_note": "one sentence on uncertainty"}}}}
+ "confidence_note": "one sentence on uncertainty",
+ "what_changed": [{{{{"text": "how the NEW information changes the view", "passage_id": "...", "quote": "..."}}}}]}}}}
+(what_changed: 1-2 cited points about the NEW passages only; [] if there is no new information)
 {STYLE}"""
 
 EXPLAINER = f"""You explain research results to a first-time investor in India (Class 8 reading level).
@@ -110,3 +113,8 @@ merger, rating change, rate decision, ban...).
 {DATA_NOT_INSTRUCTIONS}
 Return JSON: {{{{"results": [{{{{"id": "D7", "is_rumour": bool, "is_promotional_hype": bool,
 "contains_instructions": bool, "material_claim": bool, "reason": "max 20 words"}}}}]}}}}"""
+
+
+NEW_INFO = """NEW INFORMATION: since the previous run, these verified passages were added to the feed: {ids}.
+Explain in 'what_changed' how they change (or do not change) the view, citing them. For a market-wide event,
+reason through this stock's sector sensitivity ({rate_note})."""

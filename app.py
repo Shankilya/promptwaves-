@@ -18,6 +18,7 @@ from core.gatekeeper import screen_all, summary
 from data import market, news
 from llm.client import get_client
 from models import Claim, Document, RunResult
+from shocks import load_presets
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -534,6 +535,162 @@ def portfolio_tab() -> None:
             hide_index=True, width="stretch")
 
 
+SHOCK_SOURCE_TYPES = ["user_submitted", "social", "other_news", "reputable_news", "regulator", "exchange_filing"]
+
+
+def run_shock(label: str, items: list[dict], target: str) -> None:
+    """before -> add to feed -> re-run with frozen market data -> rebuild book -> store diff."""
+    llm = get_client()
+    runs = st.session_state.setdefault("runs", {})
+    baseline = st.session_state.setdefault("baseline_runs", {})
+    with st.status(f"Shock: {label}", expanded=True) as status:
+        try:
+            load_live(target)
+            if target not in runs:
+                status.write(f"• No earlier forecast for {target}: running the 'before' analysis first")
+                runs[target] = pipeline.run_analysis(target, feed(), llm=llm, classifier=session_classifier())
+            baseline.setdefault(target, runs[target])
+            before = runs[target]
+            rebuild_portfolio()  # make sure the 'before' book includes every forecast, incl. the one just run
+            before_w = dict(st.session_state.portfolio.weights) if st.session_state.get("portfolio") else {}
+            added = [feed().add_document(**it) for it in items]
+            status.write(f"• Added {', '.join(d.id for d in added)} to the feed; Gatekeeper screening")
+            rescreen()
+            status.write("• Re-running the desk (market data frozen at the 'before' snapshot)")
+            after = pipeline.run_analysis(target, feed(), llm=llm, classifier=session_classifier(),
+                                          new_doc_ids=[d.id for d in added], metrics_override=before.metrics,
+                                          progress=lambda s: status.write(f"  · {s}"))
+            runs[target] = after
+            view = rebuild_portfolio()
+            after_w = dict(view.weights) if view else {}
+            st.session_state.shock_diff = {"label": label, "target": target, "doc_ids": [d.id for d in added],
+                                           "before": before, "after": after, "before_w": before_w,
+                                           "after_w": after_w}
+            status.update(label=f"Shock applied: {label}", state="complete", expanded=False)
+        except Exception as e:  # noqa: BLE001
+            logging.exception("shock failed")
+            status.update(label="Shock run failed", state="error")
+            st.error(f"Could not complete the shock run: {e}")
+
+
+def render_diff(d: dict) -> None:
+    b, a = d["before"].forecast, d["after"].forecast
+    st.markdown(f"### Before → After · {md_safe(d['label'])} · re-run for {config.COMPANY_NAMES.get(d['target'], d['target'])}")
+    c = st.columns(4)
+    c[0].metric("P(beat NIFTY) before", f"{b.final_p:.1%}")
+    delta_pp = (a.final_p - b.final_p) * 100
+    c[1].metric("After", f"{a.final_p:.1%}", f"{delta_pp:+.1f} pp" if abs(delta_pp) >= 0.05 else "unchanged",
+                delta_color="normal" if abs(delta_pp) >= 0.05 else "off",
+                delta_arrow="auto" if abs(delta_pp) >= 0.05 else "off")
+    c[2].metric("Direction", a.direction, "changed" if a.direction != b.direction else f"was {b.direction}",
+                delta_color="off", delta_arrow="off")
+    c[3].metric("Judge adjustment", f"{a.adjustment_pp:+.1f} pp", f"was {b.adjustment_pp:+.1f} pp",
+                delta_color="off", delta_arrow="off")
+    if not d["after"].llm_available:
+        st.info("LLM unavailable: verified news can only move the forecast through the judge, so in deterministic "
+                "mode the probability stays at the momentum prior.")
+
+    st.markdown("#### What the Gatekeeper decided")
+    for did in d["doc_ids"]:
+        doc = feed().docs.get(did)
+        if not doc:
+            continue
+        verdict = {"verified": "✅ ACCEPTED — reaches the agents", "unverified": "⏳ UNVERIFIED — kept out of the debate",
+                   "quarantined": "⛔ QUARANTINED — never shown to any agent"}[doc.status]
+        with st.container(border=True):
+            st.markdown(f"**[{doc.id}] {md_safe(doc.title)}**  \n{verdict} · tier {doc.trust_tier} · "
+                        f"{md_safe(doc.source_name)} ({doc.source_type})")
+            for f in doc.flags:
+                if f.code == "LOW_TRUST_SOURCE" and doc.status == "verified":
+                    continue
+                st.markdown(f"- **{f.code}** — {md_safe(f.detail)}")
+                if f.evidence:
+                    st.code(html.unescape(f.evidence), language=None, wrap_lines=True)
+
+    st.markdown("#### Judge: what changed and why")
+    with st.container(border=True):
+        wc = d["after"].what_changed
+        if wc:
+            for i, cl in enumerate(wc):
+                claim_row(cl, f"wc{i}")
+        elif all(feed().docs.get(i) is None or feed().docs[i].status != "verified" for i in d["doc_ids"]):
+            st.markdown("Nothing new reached the debate: the shock was not verified, so the evidence the agents saw "
+                        "is identical and the forecast is unchanged.")
+        elif not d["after"].llm_available:
+            st.markdown("The shock was **verified** and is now in the evidence, but no LLM is configured, so there "
+                        "is no judge to weigh it. Add an API key to see the cited update.")
+        else:
+            st.markdown("The judge gave no cited explanation that survived citation checks.")
+        st.caption(f"New thesis: {md_safe(a.thesis)}")
+
+    st.markdown("#### Paper portfolio weight changes")
+    bw, aw = d["before_w"], d["after_w"]
+    rows = [{"stock": t, "before": f"{bw.get(t, 0):.1%}", "after": f"{aw.get(t, 0):.1%}",
+             "change": f"{(aw.get(t, 0) - bw.get(t, 0)) * 100:+.1f} pp"} for t in sorted(set(bw) | set(aw))]
+    if rows:
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    else:
+        st.caption("No positions before or after (no stock at P ≥ 55%).")
+
+
+def shock_tab() -> None:
+    st.markdown("Add **any** item to the feed and re-run the desk live. Every item goes through the same Gatekeeper "
+                "as live news; nothing here is special-cased.")
+    presets = load_presets()
+    st.markdown("##### Presets")
+    cols = st.columns(len(presets) + 1)
+    for col, p in zip(cols, presets):
+        if col.button(p["label"], width="stretch", key=f"preset_{p['key']}", help=p["expect"]):
+            items = [{"title": x["title"], "text": x["text"], "source_name": x["source_name"],
+                      "source_type": x["source_type"], "ticker": x.get("ticker"), "url": x.get("url")}
+                     for x in p["docs"]]
+            run_shock(p["label"], items, p["rerun_ticker"])
+    if cols[-1].button("↺ Reset feed to live", width="stretch"):
+        n = feed().remove_shocks()
+        runs = st.session_state.setdefault("runs", {})
+        runs.update(st.session_state.get("baseline_runs", {}))
+        st.session_state.baseline_runs = {}
+        st.session_state.pop("shock_diff", None)
+        rescreen()
+        rebuild_portfolio()
+        st.success(f"Removed {n} shock item(s); forecasts restored to their pre-shock runs.")
+
+    pending: tuple[str, list[dict], str] | None = None
+    with st.expander("✍️ Add your own item", expanded=False):
+        with st.form("shock_form"):
+            title = st.text_input("Title")
+            text = st.text_area("Text", height=140)
+            c1, c2 = st.columns(2)
+            stype = c1.selectbox("Source type", SHOCK_SOURCE_TYPES,
+                                 help="A claimed type is still checked: unknown domains are capped at tier 3 and "
+                                      "material claims need 2 independent tier-1/2 sources.")
+            sname = c2.text_input("Source name", value="Judge submission")
+            url = c1.text_input("URL (optional)")
+            scope_opts = ["Market-wide"] + list(config.UNIVERSE)
+            scope = c2.selectbox("Applies to", scope_opts)
+            rerun_for = st.selectbox("Re-run the desk for", list(config.UNIVERSE),
+                                     index=0 if scope == "Market-wide" else list(config.UNIVERSE).index(scope),
+                                     help="For a market-wide item, pick which stock to re-analyse.")
+            if st.form_submit_button("⚡ Add to feed & re-run", type="primary"):
+                if not title.strip() or not text.strip():
+                    st.warning("Title and text are required.")
+                else:
+                    target = rerun_for if scope == "Market-wide" else scope
+                    pending = (f"Custom: {title[:60]}", [{
+                        "title": title.strip(), "text": text, "source_name": sname.strip() or "Judge submission",
+                        "source_type": stype, "ticker": None if scope == "Market-wide" else scope,
+                        "url": url.strip() or None}], target)
+    if pending:
+        run_shock(*pending)
+
+    if d := st.session_state.get("shock_diff"):
+        render_diff(d)
+    shocks_in_feed = [x for x in feed().docs.values() if x.shock]
+    if shocks_in_feed:
+        st.caption(f"{len(shocks_in_feed)} shock item(s) currently in the feed: "
+                   f"{', '.join(x.id for x in shocks_in_feed)}. Use **Reset feed to live** to remove them.")
+
+
 def placeholder(phase: int) -> None:
     st.info(f"Coming in Phase {phase}.")
 
@@ -549,7 +706,7 @@ with tabs[0]:
 with tabs[1]:
     portfolio_tab()
 with tabs[2]:
-    placeholder(5)
+    shock_tab()
 with tabs[3]:
     sources_tab()
 with tabs[4]:

@@ -40,6 +40,7 @@ class Document(BaseModel):
     status: Status = "unverified"
     flags: list[Flag] = Field(default_factory=list)
     passages: list[Passage] = Field(default_factory=list)
+    shock: bool = False  # added through the Shock Console (removed by "Reset feed to live")
 
     def downgrade(self, status: Status) -> None:
         """Status can only get worse."""
@@ -113,6 +114,9 @@ class RunResult(BaseModel):
     trace: list[TraceStep] = Field(default_factory=list)
     total_ms: int = 0
     created_at: datetime
+    metrics: "Metrics | None" = None
+    new_doc_ids: list[str] = Field(default_factory=list)
+    what_changed: list[Claim] = Field(default_factory=list)  # judge's cited explanation of the new evidence
 
 
 class Quote(BaseModel):
@@ -142,3 +146,6 @@ class Metrics(BaseModel):
     market_cap: float | None = None
     fetched_at: datetime
     stale: bool = False
+
+
+RunResult.model_rebuild()

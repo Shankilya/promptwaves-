@@ -21,7 +21,7 @@ from core.feed import FeedStore
 from core.gatekeeper import screen_all, summary
 from data import market, news
 from llm.client import CallMeta, LLMClient, get_client
-from models import Argument, Claim, Forecast, RunResult, TraceStep
+from models import Argument, Claim, Forecast, Metrics, RunResult, TraceStep
 
 Progress = Callable[[str], None]
 
@@ -69,7 +69,10 @@ def ensure_live(fs: FeedStore, ticker: str) -> None:
 
 def run_analysis(ticker: str, fs: FeedStore, llm: LLMClient | None = None,
                  progress: Progress | None = None, log: bool = True,
-                 classifier: LLMClassifier | None = None) -> RunResult:
+                 classifier: LLMClassifier | None = None, new_doc_ids: list[str] | None = None,
+                 metrics_override: Metrics | None = None) -> RunResult:
+    """new_doc_ids: documents just added (Shock Console) the judge must explain.
+    metrics_override: reuse the before-run market snapshot so a shock diff isolates the shock."""
     llm = llm or get_client()
     say = progress or (lambda s: None)
     tr = Tracer()
@@ -82,6 +85,7 @@ def run_analysis(ticker: str, fs: FeedStore, llm: LLMClient | None = None,
     gsum: dict[str, int] = {}
     prior, detail = 0.5, {"z4": 0.0, "z12": 0.0}
     reasons: list[Claim] = []
+    changed: list[Claim] = []
     final, adj, direction = 0.5, 0.0, "neutral"
     conf = ""
 
@@ -91,7 +95,8 @@ def run_analysis(ticker: str, fs: FeedStore, llm: LLMClient | None = None,
             quote = market.get_live_quote(ticker)
         except Exception as e:  # noqa: BLE001
             notices.append(f"Live quote unavailable: {e}")
-        metrics = market.compute_metrics(ticker)
+        metrics = (Metrics.model_validate(metrics_override.model_dump()) if metrics_override is not None
+                   else market.compute_metrics(ticker))
         try:
             bench_q = market.get_live_quote(config.BENCHMARK)
         except Exception:  # noqa: BLE001
@@ -166,13 +171,17 @@ def run_analysis(ticker: str, fs: FeedStore, llm: LLMClient | None = None,
     jo = judge_mod.JudgeOutput()
     with tr.step("judge", calls) as s:
         if llm.available:
-            jo = judge_mod.judge(ctx, prior, args, pool, llm)
+            in_ctx = {p.id for _, p in ctx.passages}
+            new_pids = [p.id for d in docs if d.id in set(new_doc_ids or []) and d.status == "verified"
+                        for p in d.passages if p.id in in_ctx]
+            jo = judge_mod.judge(ctx, prior, args, pool, llm, new_passage_ids=new_pids)
         if not jo.ok:
             s.status = "fallback" if llm.available else "skipped"
 
     say("Verifying every citation")
     with tr.step("verify") as s:
         reasons = keep("judge", jo.key_reasons)
+        changed = keep("judge: what changed", jo.what_changed)
         final, adj, direction = forecast.combine(prior, jo.adjustment_pp, len(reasons))
         if jo.ok and jo.adjustment_pp and not reasons:
             notices.append("Judge adjustment set to 0: none of its reasons survived citation checks.")
@@ -210,6 +219,8 @@ def run_analysis(ticker: str, fs: FeedStore, llm: LLMClient | None = None,
         summary_text = g(summary_text)
         wrong = [g(x) for x in wrong]
         conf = g(jo.confidence_note)
+        for c in changed:
+            c.text = g(c.text)
         s.note = f"{len(rewrites)} phrase(s) rewritten"
 
     if log:
@@ -221,4 +232,5 @@ def run_analysis(ticker: str, fs: FeedStore, llm: LLMClient | None = None,
         summary=summary_text, what_could_go_wrong=wrong, confidence_note=conf, guardrail_rewrites=rewrites,
         gate_summary=gsum, llm_available=llm.available, notices=notices, trace=tr.steps,
         total_ms=int((time.time() - t_start) * 1000), created_at=datetime.now(config.IST),
+        metrics=metrics, new_doc_ids=list(new_doc_ids or []), what_changed=changed,
     )
