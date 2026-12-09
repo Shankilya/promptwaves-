@@ -1,0 +1,19 @@
+# secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# runtime state
+data_cache/*
+!data_cache/.gitkeep
+!data_cache/sample_*.json
+.llm_cache/
+forecasts.jsonl
