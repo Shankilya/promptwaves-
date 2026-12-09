@@ -21,6 +21,11 @@ BANNED: list[tuple[str, str]] = [
     (r"\bcan'?t lose\b", "can lose"),
     (r"\bno[- ]brainer\b", "a judgement call"),
     (r"\bto the moon\b", "higher"),
+    # Hindi / Marathi
+    (r"गारंटीड|पक्का मुनाफ़ा|पक्का मुनाफा|पक्का फायदा", "कोई गारंटी नहीं"),
+    (r"(अभी|ज़रूर|जरूर) (खरीदें|बेचें)", "सबूतों पर विचार करें"),
+    (r"(आत्ता|नक्की) (खरेदी|विक्री) करा", "पुराव्यांचा विचार करा"),
+    (r"हमखास नफा", "कोणतीही हमी नाही"),
 ]
 _BANNED = [(re.compile(p, re.IGNORECASE), r) for p, r in BANNED]
 _TARGET = re.compile(r"\b(target|price target|tp)\s*(price\s*)?(of\s*|to\s*|at\s*|:\s*)?(₹|rs\.?|inr)\s*[\d,]+(\.\d+)?",

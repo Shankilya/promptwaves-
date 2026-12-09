@@ -17,13 +17,21 @@ For a chosen NSE stock, Signal Desk:
 3. runs a **Bull vs Bear vs Quant debate** (with a rebuttal round) using only verified, passage-cited evidence;
 4. has a **Judge** adjust a code-computed **momentum prior** by at most ±15 percentage points. Example output: *"46% probability to beat NIFTY 50 over the next 4 weeks"*;
 5. **verifies every citation deterministically** (passage ID + fuzzy quote + number check) and removes any claim that fails;
-6. explains the result in **plain language** for a first-time investor;
-7. applies **guardrails**: no advice, no price targets, no "guaranteed / sure-shot" language.
-
+6. explains the result in **plain language** for a first-time investor, in **English, हिन्दी or मराठी**, with a 🔊 voice option;
+7. applies **guardrails**: no advice, no price targets, no "guaranteed / sure-shot" language, and "should I buy?" questions are reframed;
 8. builds a **risk-managed paper portfolio** with position, sector, cash and drawdown limits, VaR and stress tests.
-9. includes a **Shock Console** where anyone can add an item to the feed and re-run live, with a before → after diff.
+9. includes a **Shock Console** where anyone can add an item to the feed and re-run live, with a before → after diff;
+10. shows a **Trust & Evals** dashboard: adversarial suite results, citation-integrity history, the forecast log with Brier status, and the agent trace with token and cost meter.
 
-*(Coming in Phase 6: Hindi/Marathi + voice, and the Trust & Evals dashboard.)*
+## Screenshots
+
+| Analyze: forecast, summary in 3 languages | Shock Console: poisoned note quarantined |
+|---|---|
+| ![Analyze](docs/screenshots/analyze.jpg) | ![Shock](docs/screenshots/shock_poisoned.jpg) |
+| **Paper portfolio: limits, VaR, stress tests** | **Trust & Evals: 25/25 attacks blocked** |
+| ![Portfolio](docs/screenshots/portfolio.jpg) | ![Trust](docs/screenshots/trust_evals.jpg) |
+
+The app has 6 tabs: 🔍 Analyze · 💼 Portfolio · ⚡ Shock Console · 📄 Sources · 🛡️ Trust & Evals · ℹ️ Method.
 
 ## Architecture
 
@@ -44,7 +52,8 @@ flowchart LR
     P[Momentum prior<br/>code] --> J[Judge<br/>±15 pp bounded]
     R --> J
     J --> V[Citation verifier<br/>ID · quote · numbers]
-    V --> E[Explainer] --> GR[Guardrails] --> UI[Streamlit UI]
+    V --> E[Explainer<br/>EN · HI · MR + voice] --> GR[Guardrails] --> UI[Streamlit UI]
+    V --> K[Risk engine<br/>sizing · limits · VaR · stress] --> UI
 ```
 
 ## Data sources
@@ -122,6 +131,14 @@ Market data is frozen at the "before" snapshot, so the diff isolates the effect 
 
 Without an LLM key, a verified shock is accepted into the evidence but cannot move the probability, because only the judge can adjust the prior. The UI says so.
 
+## Plain language, Hindi and Marathi
+
+The explainer writes a ~120-word, Class-8-level summary ("out of 100 similar situations, about 58 would…"), with one analogy, inline definitions, citation chips, "What could go wrong" and the disclaimer.
+
+- The **language toggle** translates with the fast model. The translation is **rejected** if any number or citation chip changes, and a deterministic Hindi/Marathi template is shown instead. The same template is used when no LLM is available.
+- Hindi and Marathi banned phrases (e.g. "पक्का मुनाफ़ा", "अभी खरीदें") are rewritten by the guardrails, just like English ones.
+- **🔊 Listen** reads the summary aloud with gTTS (`en` / `hi` / `mr`). It needs internet and fails gracefully.
+
 ## Risk rules (paper portfolio)
 
 The book starts with ₹10,00,000 of **paper** capital. It is long-only, with no leverage, no shorting and **no real orders**. Rules are applied in this order, and every change is logged in plain words:
@@ -154,7 +171,7 @@ python -m venv .venv && . .venv/bin/activate     # Windows: .venv\Scripts\activa
 pip install -r requirements.txt
 cp .env.example .env                              # add GROQ_API_KEY / GEMINI_API_KEY / NVIDIA_API_KEY
 streamlit run app.py
-pytest -q                                         # 277 tests
+pytest -q                                         # 283 tests
 python scripts/run_evals.py                       # writes evals/results.json
 ```
 
@@ -163,6 +180,9 @@ python scripts/run_evals.py                       # writes evals/results.json
 1. Push this repo to GitHub.
 2. On share.streamlit.io, create a new app → this repo → `app.py`.
 3. Under **Settings → Secrets**, add `GROQ_API_KEY`, `GEMINI_API_KEY` and `NVIDIA_API_KEY` (TOML format). Never commit keys.
+4. The dark theme comes from `.streamlit/config.toml`. Python 3.11+ is required.
+
+Backup: a Hugging Face Space (Streamlit SDK) with the same files and the keys as Space secrets.
 
 ## Limitations
 
@@ -170,6 +190,9 @@ python scripts/run_evals.py                       # writes evals/results.json
 - The momentum prior is weak by design. 4-week relative returns are noisy, and no model removes that uncertainty.
 - Corroboration matches event *types* by keyword, which may miss paraphrases or group unrelated events of the same type.
 - Forecast scoring needs 4 weeks to pass before the first Brier score exists.
+- Without an LLM key, verified news cannot move the forecast; only the judge adjusts the prior.
+- The universe is 8 large-cap NIFTY stocks. The forecast log lives on the app's disk, so a Streamlit Cloud restart clears it.
+- The architecture diagram in the Method tab loads Mermaid from a CDN; its source is also shown as text.
 
 ## Disclaimer
 

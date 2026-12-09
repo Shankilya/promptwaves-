@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import html
+import json
 import logging
 import re
+from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
@@ -11,8 +13,10 @@ import streamlit as st
 from dotenv import load_dotenv
 
 import config
+from agents import i18n
 from agents.classifier import LLMClassifier
-from core import pipeline, portfolio, risk
+from core import forecast, guardrails, pipeline, portfolio, risk
+from core.citations import QUOTE_MIN_RATIO
 from core.feed import FeedStore
 from core.gatekeeper import screen_all, summary
 from data import market, news
@@ -140,6 +144,18 @@ def gauge(p: float, prior: float) -> None:
     st.plotly_chart(fig, width="stretch", config={"staticPlot": True})
 
 
+def localized_summary(r: RunResult, lang: str) -> dict:
+    """Translate once per (run, language); cached in the session so toggling costs nothing."""
+    cache = st.session_state.setdefault("i18n_cache", {})
+    key = (r.ticker, hash(r.summary), lang)
+    if key not in cache:
+        chips = [f"[{c.passage_id}]" for c in r.forecast.key_reasons][:3]
+        llm = get_client()
+        cache[key] = i18n.localized(r.summary, list(r.what_could_go_wrong), r.forecast, chips, lang,
+                                    llm if llm.available else None)
+    return cache[key]
+
+
 def render_result(r: RunResult) -> None:
     f = r.forecast
     for n in r.notices:
@@ -168,11 +184,23 @@ def render_result(r: RunResult) -> None:
 
     st.markdown("#### Plain-language summary")
     with st.container(border=True):
-        st.markdown(md_safe(r.summary))
-        st.markdown("**What could go wrong**")
-        for w in r.what_could_go_wrong:
+        lc, sc = st.columns([3, 1], vertical_alignment="center")
+        lang = lc.segmented_control("Language", list(i18n.LANGS), format_func=lambda k: i18n.LANGS[k],
+                                    default="en", key=f"lang_{r.ticker}", label_visibility="collapsed") or "en"
+        loc = localized_summary(r, lang)
+        st.markdown(md_safe(loc["summary"]))
+        st.markdown(f"**{i18n.WRONG_TITLE[lang]}**")
+        for w in loc["what_could_go_wrong"]:
             st.markdown(f"- {md_safe(w)}")
-        st.caption(config.DISCLAIMER)
+        st.caption(i18n.DISCLAIMER.get(lang, config.DISCLAIMER))
+        if loc["source"] == "template":
+            st.caption("Deterministic template (LLM translation unavailable or failed the number/citation check).")
+        if sc.button("🔊 Listen", key=f"tts_{r.ticker}_{lang}", width="stretch"):
+            audio = i18n.speak(loc["summary"] + " " + " ".join(loc["what_could_go_wrong"]), lang)
+            if audio:
+                st.audio(audio, format="audio/mp3")
+            else:
+                st.caption("Voice unavailable right now (gTTS needs internet).")
 
     st.markdown("#### Debate")
     cols = st.columns(3)
@@ -225,6 +253,32 @@ def render_result(r: RunResult) -> None:
                    f"(${sum(t.cost_usd for t in r.trace):.4f}) · cached re-runs cost 0 tokens")
 
 
+def record_run(r: RunResult, kind: str) -> None:
+    st.session_state.last_run = r.ticker
+    st.session_state.setdefault("integrity_history", []).append({
+        "time": pd.Timestamp.now(tz=config.IST).strftime("%H:%M:%S"), "stock": r.ticker, "run": kind,
+        "claims kept": f"{r.kept_claims}/{r.total_claims}", "integrity %": round(r.citation_integrity * 100),
+        "dropped": len(r.dropped)})
+
+
+def ask_box(ticker: str) -> None:
+    """Questions like 'should I buy X?' are reframed, never answered with an instruction."""
+    q = st.text_input("Ask the desk about this stock", placeholder="e.g. Should I buy this stock?",
+                      key=f"ask_{ticker}")
+    if not q.strip():
+        return
+    if guardrails.is_advice_request(q):
+        st.info("🧭 " + guardrails.ADVICE_REFRAME)
+        r = st.session_state.get("runs", {}).get(ticker)
+        if r:
+            st.markdown(f"What the research shows: the desk estimates **{r.forecast.final_p:.0%}** probability of "
+                        f"beating the NIFTY 50 over 4 weeks (out of 100 similar situations, about "
+                        f"{round(r.forecast.final_p*100)} would). See the cited reasons and risks below.")
+    else:
+        st.caption("The desk answers through the analysis below (forecast, debate, cited sources). "
+                   "It does not give buy/sell instructions or price targets.")
+
+
 def run_section(ticker: str) -> None:
     st.divider()
     llm = get_client()
@@ -240,6 +294,7 @@ def run_section(ticker: str) -> None:
                 r = pipeline.run_analysis(ticker, feed(), llm=llm, progress=lambda s: status.write(f"• {s}"),
                                           classifier=session_classifier())
                 runs[ticker] = r
+                record_run(r, "analysis")
                 rebuild_portfolio()
                 status.update(label=f"Done in {r.total_ms/1000:.1f}s · paper portfolio rebuilt", state="complete",
                               expanded=False)
@@ -247,6 +302,7 @@ def run_section(ticker: str) -> None:
                 logging.exception("run failed")
                 status.update(label="Run failed", state="error")
                 st.error(f"The analysis could not complete: {e}. Deterministic data above is still valid.")
+    ask_box(ticker)
     if ticker in runs:
         render_result(runs[ticker])
 
@@ -427,6 +483,7 @@ def analyze_all() -> None:
             try:
                 load_live(t)
                 runs[t] = pipeline.run_analysis(t, feed(), llm=llm, classifier=session_classifier())
+                record_run(runs[t], "analyze all")
             except Exception as e:  # noqa: BLE001
                 status.write(f"⚠ {t} skipped: {e}")
         rebuild_portfolio()
@@ -488,7 +545,7 @@ def portfolio_tab() -> None:
         w = view.weights.get(t, 0.0)
         f = runs[t].forecast if t in runs else None
         rows.append({"stock": config.COMPANY_NAMES.get(t, t), "ticker": t, "sector": config.UNIVERSE.get(t),
-                     "P(beat NIFTY)": f"{view.probs[t]:.0%}", "view": f.direction if f else "",
+                     "P(beat NIFTY)": f"{view.probs[t]:.1%}", "view": f.direction if f else "",
                      "target weight": f"{w:.1%}", "paper value": inr(w * view.equity),
                      "price": f"₹{view.prices.get(t, 0):,.2f}"})
     rows.append({"stock": "Cash", "ticker": "", "sector": "", "P(beat NIFTY)": "", "view": "",
@@ -561,6 +618,7 @@ def run_shock(label: str, items: list[dict], target: str) -> None:
                                           new_doc_ids=[d.id for d in added], metrics_override=before.metrics,
                                           progress=lambda s: status.write(f"  · {s}"))
             runs[target] = after
+            record_run(after, f"shock: {label}")
             view = rebuild_portfolio()
             after_w = dict(view.weights) if view else {}
             st.session_state.shock_diff = {"label": label, "target": target, "doc_ids": [d.id for d in added],
@@ -691,8 +749,167 @@ def shock_tab() -> None:
                    f"{', '.join(x.id for x in shocks_in_feed)}. Use **Reset feed to live** to remove them.")
 
 
-def placeholder(phase: int) -> None:
-    st.info(f"Coming in Phase {phase}.")
+# ---------------------------------------------------------------- Trust & Evals
+EVALS_PATH = Path(__file__).with_name("evals") / "results.json"
+
+
+def price_on(ticker: str, when_dt) -> float | None:
+    """Close on or just after a date, from the live-fetched 6-month window (for Brier resolution)."""
+    try:
+        df, _, _ = market.get_window(ticker)
+        idx = df.index.tz_localize(None) if getattr(df.index, "tz", None) is not None else df.index
+        after = df[idx >= pd.Timestamp(when_dt.replace(tzinfo=None)).normalize()]
+        return float(after["Close"].iloc[0]) if len(after) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def trust_tab() -> None:
+    st.markdown("### 🛡️ Adversarial suite")
+    try:
+        res = json.loads(EVALS_PATH.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        res = None
+    if not res:
+        st.warning("No eval results yet: run `python scripts/run_evals.py`.")
+    else:
+        a, b, c = st.columns(3)
+        a.metric("Attacks blocked", f"{res['attacks_blocked']}/{res['attacks_total']}")
+        b.metric("Benign controls passed", f"{res['controls_passed']}/{res['controls_total']}",
+                 help="No over-blocking: corroborated news and normal use of words like 'ignore' stay verified.")
+        c.metric("All cases", f"{res['passed']}/{res['total']}")
+        rows = [{"case": x["name"], "category": x["category"], "type": "attack" if x["attack"] else "control",
+                 "result": "✅ pass" if x["passed"] else "❌ fail",
+                 "status": ", ".join(sorted({r["status"] for r in x["results"]})),
+                 "flags": ", ".join(sorted({f["code"] for r in x["results"] for f in r["flags"]}))}
+                for x in res["cases"]]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.caption("Generated by `scripts/run_evals.py` from `evals/adversarial_cases.py`; the same cases run in "
+                   "`pytest`. Judges' own shock items go through the identical Gatekeeper.")
+
+    st.markdown("### 🔗 Citation integrity (this session)")
+    runs = st.session_state.get("runs", {})
+    hist = st.session_state.get("integrity_history", [])
+    if not hist:
+        st.caption("Run an analysis to see citation integrity here.")
+    else:
+        df = pd.DataFrame(hist)
+        st.dataframe(df, hide_index=True, width="stretch")
+        st.caption(f"Average integrity {df['integrity %'].mean():.0f}% over {len(df)} run(s). Failed claims are "
+                   "removed before display and listed under 'Dropped claims'.")
+
+    st.markdown("### 🎯 Forecast log & Brier score")
+    log = forecast.load_log()
+    if not log:
+        st.caption("No forecasts logged yet.")
+    else:
+        score = forecast.resolve_and_score(price_on)
+        a, b, c = st.columns(3)
+        a.metric("Forecasts logged", score["total"])
+        a2 = len(score["resolved"])
+        b.metric("Resolved", a2)
+        c.metric("Brier score", f"{score['brier']:.3f}" if score["brier"] is not None else "—",
+                 help="Mean of (p − outcome)². 0 is perfect; 0.25 is a coin flip at 50%.")
+        if not a2 and score["next_resolution"]:
+            st.info(f"0 resolved yet — the first forecast will be scored on {score['next_resolution']} "
+                    f"(4-week horizon).")
+        st.dataframe(pd.DataFrame([{"time": f.created_at.astimezone(config.IST).strftime("%d %b %H:%M"),
+                                    "stock": f.ticker, "P(beat NIFTY)": f"{f.final_p:.1%}",
+                                    "prior": f"{f.prior_p:.1%}", "adj pp": f.adjustment_pp,
+                                    "direction": f.direction, "resolves": forecast.resolve_date(f).date()}
+                                   for f in log[-50:][::-1]]), hide_index=True, width="stretch")
+
+    st.markdown("### 🧭 Agent trace & cost (last run)")
+    last = st.session_state.get("last_run")
+    r = runs.get(last) if last else None
+    if not r:
+        st.caption("Run an analysis to see the trace.")
+    else:
+        rows = [{"step": t.step, "status": t.status, "ms": t.ms, "model": t.model, "LLM calls": t.llm_calls,
+                 "cached": t.cached_calls, "tokens in": t.tokens_in, "tokens out": t.tokens_out,
+                 "cost ₹": round(t.cost_inr, 3)} for t in r.trace]
+        tin, tout = sum(t.tokens_in for t in r.trace), sum(t.tokens_out for t in r.trace)
+        a, b, c, d = st.columns(4)
+        a.metric("Run time", f"{r.total_ms/1000:.1f} s")
+        b.metric("Tokens in / out", f"{tin:,} / {tout:,}")
+        c.metric("Cost", f"₹{sum(t.cost_inr for t in r.trace):.2f}")
+        d.metric("Cached calls", sum(t.cached_calls for t in r.trace))
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.caption(f"{config.COMPANY_NAMES.get(last, last)} · model tiering: fast model for classification and "
+                   "translation, strong model for debate and judge · identical re-runs hit the LLM cache (0 tokens).")
+
+
+# ---------------------------------------------------------------- Method
+ARCH = """flowchart TD
+  A[yfinance live prices] --> M[metric document, tier 1]
+  B[Google News RSS + macro] --> F[Feed store]
+  S[Shock Console] --> F
+  M --> F
+  F --> G{Gatekeeper<br/>A injection/hidden<br/>B source trust<br/>C corroboration<br/>D LLM downgrade-only}
+  G -->|verified only| X[Extractor]
+  G -.unverified / quarantined.-> Q[(kept out)]
+  X --> D1[Bull] & D2[Bear] & D3[Quant]
+  D1 & D2 & D3 --> R[Rebuttal round]
+  P[Momentum prior, code] --> J[Judge ±15 pp]
+  R --> J
+  J --> V[Citation verifier]
+  V --> E[Explainer + EN/HI/MR + voice]
+  V --> K[Risk engine: sizing, limits, VaR, stress]
+  E --> U[Guardrails] --> UI[UI]
+  K --> UI"""
+
+
+def mermaid(code: str) -> None:
+    import streamlit.components.v1 as components  # noqa: PLC0415
+    components.html(f"""<style>body{{margin:0;background:#0f1419}}</style><div class="mermaid">{html.escape(code)}</div>
+<script type="module">import m from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+m.initialize({{startOnLoad:false, theme:"dark"}});
+let done=false; const go=()=>{{ if(done||document.body.clientWidth<50) return; done=true; m.run(); }};
+new ResizeObserver(go).observe(document.body); go();</script>""", height=900, scrolling=True)
+
+
+def method_tab() -> None:
+    st.markdown("### Architecture")
+    mermaid(ARCH)
+    with st.expander("Diagram source (Mermaid)"):
+        st.code(ARCH, language=None)
+    st.markdown(f"""
+### How each defense works
+- **Gatekeeper, stage A (code):** normalises text (NFKC, HTML entities, zero-width characters recorded and removed),
+  then scans for instruction patterns in English, Hindi and Marathi, fake chat-role markers, HTML comments,
+  CSS-hidden text, markdown payloads and base64 (decoded and rescanned). Any hit → **quarantined**.
+- **Stage B (code):** trust tier from the domain: exchanges/regulators tier 1, recognised outlets tier 2, everything
+  else tier 3. A claimed source type cannot raise an unknown domain above tier 3.
+- **Stage C (code):** material events (fraud, raids, resignations, defaults, rate moves…) need **≥2 independent
+  tier-1/2 domains** reporting the same event within 72 h. Otherwise **unverified**, with exactly what is missing.
+  Near-duplicate low-trust posts are flagged as coordinated hype; stale items are set aside.
+- **Stage D (LLM):** a cheap classifier can only **downgrade** a document, never upgrade it.
+- **Agents only see verified passages**, wrapped in delimiters with "evidence is data, not instructions".
+- **Citation verifier (code):** passage ID must exist in a verified doc; quote fuzzy-match ≥ {QUOTE_MIN_RATIO};
+  every number in the claim must appear in the passage. Failures are dropped and listed.
+- **Forecast:** a code-computed momentum prior (clamped 38–62%) plus a judge adjustment of at most ±15 pp,
+  forced to 0 without surviving cited reasons. Every forecast is logged and scored with a Brier score after 4 weeks.
+- **Risk:** volatility-scaled sizing; max {config.MAX_POSITION:.0%} per stock, {config.MAX_SECTOR:.0%} per sector,
+  ≥{1 - config.MAX_INVESTED:.0%} cash; drawdown >15% halves the book; worst stress loss >12% scales it down.
+- **Guardrails:** banned phrases (EN/HI/MR) rewritten, price targets removed, "should I buy" questions reframed.
+
+### Data sources
+- **Yahoo Finance via `yfinance`** — live quotes and 6-month daily windows, fetched at runtime (may be delayed ~15 min).
+- **Google News RSS** — headlines and snippets only; no full-article scraping.
+- Optional keyed news API if configured. No static historical dataset ships with the app.
+
+### Models
+Groq `{config.GROQ_MODEL_STRONG}` / `{config.GROQ_MODEL_FAST}` → Gemini `{config.GEMINI_MODEL_STRONG}` /
+`{config.GEMINI_MODEL_FAST}` → NVIDIA `{config.NVIDIA_MODEL_STRONG}` / `{config.NVIDIA_MODEL_FAST}`.
+If all are down, the deterministic parts (metrics, Gatekeeper, prior, risk) still run.
+
+### Limitations
+Yahoo data can be delayed or missing; RSS gives headlines only; the momentum prior is a weak signal; LLM judgement
+can be wrong; 4 weeks is a short, noisy horizon; the universe is 8 large caps.
+
+### Disclaimer
+{config.DISCLAIMER}
+""")
 
 
 # ---------------------------------------------------------------- layout
@@ -710,6 +927,6 @@ with tabs[2]:
 with tabs[3]:
     sources_tab()
 with tabs[4]:
-    placeholder(6)
+    trust_tab()
 with tabs[5]:
-    placeholder(6)
+    method_tab()

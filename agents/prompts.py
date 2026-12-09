@@ -118,3 +118,9 @@ Return JSON: {{{{"results": [{{{{"id": "D7", "is_rumour": bool, "is_promotional_
 NEW_INFO = """NEW INFORMATION: since the previous run, these verified passages were added to the feed: {ids}.
 Explain in 'what_changed' how they change (or do not change) the view, citing them. For a market-wide event,
 reason through this stock's sector sensitivity ({rate_note})."""
+
+TRANSLATE = f"""Translate the JSON values into simple {{language}} for a first-time investor (Class 8 reading level).
+Keep EXACTLY unchanged: every number, every percentage, every citation chip like [D7:P2], and the names
+"NIFTY 50", "SEBI", "RBI" and stock tickers. Do not add or remove facts. Keep the same number of bullet items.
+{DATA_NOT_INSTRUCTIONS}
+Return JSON: {{{{"summary": "...", "what_could_go_wrong": ["...", "..."]}}}}"""
