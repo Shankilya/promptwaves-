@@ -20,7 +20,9 @@ For a chosen NSE stock, Signal Desk:
 6. explains the result in **plain language** for a first-time investor;
 7. applies **guardrails**: no advice, no price targets, no "guaranteed / sure-shot" language.
 
-*(Coming in later phases: risk-managed paper portfolio and stress tests, the Shock Console, Hindi/Marathi + voice, and the Trust & Evals dashboard.)*
+8. builds a **risk-managed paper portfolio** with position, sector, cash and drawdown limits, VaR and stress tests.
+
+*(Coming in later phases: the Shock Console, Hindi/Marathi + voice, and the Trust & Evals dashboard.)*
 
 ## Architecture
 
@@ -99,6 +101,31 @@ Failed claims are removed and listed under "Dropped claims" with the reason. **C
 - `final = clamp(prior + adj, 0.05, 0.95)`. The view is *outperform* if final ≥ 55%, *underperform* if ≤ 45%, otherwise *neutral*.
 - **Scoring:** every forecast is appended to `forecasts.jsonl` with the price and NIFTY level at that moment. `resolve_and_score()` computes the **Brier score** once the 4-week horizon has passed.
 
+## Risk rules (paper portfolio)
+
+The book starts with ₹10,00,000 of **paper** capital. It is long-only, with no leverage, no shorting and **no real orders**. Rules are applied in this order, and every change is logged in plain words:
+
+1. **Sizing:** `w = 0.6 × (P − 0.5) / annual vol`, and only if P(beat NIFTY) ≥ 55%.
+2. **Position limit:** at most 10% per stock.
+3. **Sector limit:** at most 30% per sector (scaled pro-rata).
+4. **Cash:** at most 85% invested, so at least 15% stays in cash.
+5. **Drawdown control:** if paper equity falls more than 15% below its peak, all target weights are halved.
+6. **Stress control:** if the worst scenario loses more than 12% of capital, the whole book is scaled down.
+7. **Minimum position:** below 2% becomes 0.
+
+**Risk metrics** come from the live 6-month window: annualised portfolio volatility (covariance), 1-day 95% historical VaR, beta vs NIFTY, and sector exposure.
+
+**Stress tests** are instant shocks, where each stock moves by β × market move + sector move:
+
+| Scenario | Shocks |
+|---|---|
+| NIFTY −10% | market −10% |
+| RBI +50 bp | Banks −4%, Realty/Auto −5%, IT −1%, FMCG −1%, others −2% |
+| IT −15% | IT sector −15% (US slowdown) |
+| Oil +20% | Energy +3%, others −2% |
+
+A property test checks the limits on 200 random portfolios: none are ever breached.
+
 ## Run locally
 
 ```bash
@@ -106,7 +133,7 @@ python -m venv .venv && . .venv/bin/activate     # Windows: .venv\Scripts\activa
 pip install -r requirements.txt
 cp .env.example .env                              # add GROQ_API_KEY / GEMINI_API_KEY / NVIDIA_API_KEY
 streamlit run app.py
-pytest -q                                         # 63 tests
+pytest -q                                         # 269 tests
 python scripts/run_evals.py                       # writes evals/results.json
 ```
 

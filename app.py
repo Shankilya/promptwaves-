@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 
 import config
 from agents.classifier import LLMClassifier
-from core import pipeline
+from core import pipeline, portfolio, risk
 from core.feed import FeedStore
 from core.gatekeeper import screen_all, summary
 from data import market, news
@@ -239,7 +239,9 @@ def run_section(ticker: str) -> None:
                 r = pipeline.run_analysis(ticker, feed(), llm=llm, progress=lambda s: status.write(f"• {s}"),
                                           classifier=session_classifier())
                 runs[ticker] = r
-                status.update(label=f"Done in {r.total_ms/1000:.1f}s", state="complete", expanded=False)
+                rebuild_portfolio()
+                status.update(label=f"Done in {r.total_ms/1000:.1f}s · paper portfolio rebuilt", state="complete",
+                              expanded=False)
             except Exception as e:  # noqa: BLE001
                 logging.exception("run failed")
                 status.update(label="Run failed", state="error")
@@ -289,7 +291,7 @@ def analyze_tab() -> None:
         cols[0].metric("4-week return", f"{m.ret_4w*100:+.1f}%", f"{m.rel_ret_4w*100:+.1f}% vs NIFTY")
         cols[1].metric("3-month return", f"{m.ret_3m*100:+.1f}%", f"{m.rel_ret_3m*100:+.1f}% vs NIFTY")
         cols[2].metric("Volatility 20d (ann.)", f"{m.vol_20d*100:.1f}%", f"60d: {m.vol_60d*100:.1f}%",
-                       delta_color="off")
+                       delta_color="off", delta_arrow="off")
         cols[3].metric("Beta (6m)", f"{m.beta_6m:.2f}")
         cols = st.columns(4)
         cols[0].metric("Max drawdown (6m)", f"{m.max_drawdown_6m*100:.1f}%")
@@ -392,6 +394,146 @@ def sources_tab() -> None:
                 st.markdown(f":orange-background[`[{p.id}]` {txt}]" if p.id == jump else f"`[{p.id}]` {txt}")
 
 
+def paper_book() -> risk.PaperBook:
+    if "book" not in st.session_state:
+        st.session_state.book = risk.PaperBook()
+    return st.session_state.book
+
+
+def rebuild_portfolio() -> portfolio.PortfolioView | None:
+    runs = st.session_state.get("runs", {})
+    if not runs:
+        return None
+    try:
+        view = portfolio.build(runs, paper_book())
+    except Exception as e:  # noqa: BLE001
+        logging.exception("portfolio build failed")
+        st.session_state.portfolio_error = str(e)
+        return None
+    st.session_state.prev_portfolio = st.session_state.get("portfolio")
+    st.session_state.portfolio = view
+    st.session_state.pop("portfolio_error", None)
+    return view
+
+
+def analyze_all() -> None:
+    llm = get_client()
+    runs = st.session_state.setdefault("runs", {})
+    todo = [t for t in config.UNIVERSE if t not in runs]
+    with st.status(f"Analyzing {len(todo)} stock(s)…", expanded=True) as status:
+        for i, t in enumerate(todo, 1):
+            status.write(f"{i}/{len(todo)} · {config.COMPANY_NAMES[t]}")
+            try:
+                load_live(t)
+                runs[t] = pipeline.run_analysis(t, feed(), llm=llm, classifier=session_classifier())
+            except Exception as e:  # noqa: BLE001
+                status.write(f"⚠ {t} skipped: {e}")
+        rebuild_portfolio()
+        status.update(label="All stocks analyzed · paper portfolio rebuilt", state="complete", expanded=False)
+
+
+def inr(x: float) -> str:
+    return f"₹{x:,.0f}"
+
+
+def lakh(x: float) -> str:
+    return f"₹{x / 1e5:,.2f} L"
+
+
+def portfolio_tab() -> None:
+    st.error("🧾 **PAPER PORTFOLIO — NO REAL ORDERS.** Hypothetical ₹10,00,000 book for education. Long-only, "
+             "no leverage, no shorting. Nothing here connects to a broker.")
+    runs = st.session_state.get("runs", {})
+    a, b, c = st.columns([1.3, 1.3, 3], vertical_alignment="center")
+    if a.button("▶ Analyze all 8 stocks", width="stretch", type="primary"):
+        analyze_all()
+    if b.button("↻ Rebuild portfolio", width="stretch", disabled=not runs):
+        rebuild_portfolio()
+    c.caption(f"Forecasts available for {len(runs)}/{len(config.UNIVERSE)} stocks: "
+              f"{', '.join(sorted(t.split('.')[0] for t in runs)) or 'none yet'}. The book is built from every "
+              f"cached forecast.")
+    if err := st.session_state.get("portfolio_error"):
+        st.warning(f"Portfolio could not be rebuilt: {err}")
+    view: portfolio.PortfolioView | None = st.session_state.get("portfolio")
+    if view is None:
+        st.info("Run an analysis (Analyze tab) or click **Analyze all 8 stocks** to build the paper portfolio.")
+        return
+    for n in view.notes:
+        st.warning(n)
+    if view.drawdown_halved:
+        st.error(f"📉 Drawdown control active: paper equity is {view.drawdown:.1%} below its peak "
+                 f"(limit {config.DRAWDOWN_HALVE_AT:.0%}), so all target weights are halved.")
+    if view.stress_scaled:
+        st.warning(f"🧯 Stress control active: the worst scenario would have lost more than "
+                   f"{config.STRESS_WORST_MAX_LOSS:.0%} of capital, so the whole book was scaled down.")
+
+    m = view.metrics
+    k = st.columns(4)
+    k[0].metric("Paper equity", lakh(view.equity), f"drawdown {view.drawdown:.1%}", delta_color="off",
+                delta_arrow="off", help=inr(view.equity))
+    k[1].metric("Invested", f"{m.invested:.0%}", f"cash {m.cash:.0%}", delta_color="off", delta_arrow="off")
+    k[2].metric("Portfolio vol (ann.)", f"{m.ann_vol:.1%}")
+    k[3].metric("1-day 95% VaR", inr(m.var_1d_95_inr), f"{m.var_1d_95_pct:.2%} of equity", delta_color="off",
+                delta_arrow="off")
+    k = st.columns(4)
+    k[0].metric("Beta vs NIFTY", f"{m.beta:.2f}")
+    k[1].metric("Positions", len(view.weights))
+    k[2].metric("Max position limit", f"{config.MAX_POSITION:.0%}")
+    k[3].metric("Max sector limit", f"{config.MAX_SECTOR:.0%}")
+
+    st.markdown("#### Holdings (paper)")
+    rows = []
+    for t in sorted(view.probs, key=lambda x: -view.weights.get(x, 0)):
+        w = view.weights.get(t, 0.0)
+        f = runs[t].forecast if t in runs else None
+        rows.append({"stock": config.COMPANY_NAMES.get(t, t), "ticker": t, "sector": config.UNIVERSE.get(t),
+                     "P(beat NIFTY)": f"{view.probs[t]:.0%}", "view": f.direction if f else "",
+                     "target weight": f"{w:.1%}", "paper value": inr(w * view.equity),
+                     "price": f"₹{view.prices.get(t, 0):,.2f}"})
+    rows.append({"stock": "Cash", "ticker": "", "sector": "", "P(beat NIFTY)": "", "view": "",
+                 "target weight": f"{m.cash:.1%}", "paper value": inr(m.cash * view.equity), "price": ""})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("#### Sector exposure")
+        if m.sector_exposure:
+            sdf = pd.DataFrame({"sector": list(m.sector_exposure), "weight %": [v * 100 for v in m.sector_exposure.values()]})
+            fig = px.bar(sdf, x="sector", y="weight %")
+            fig.add_hline(y=config.MAX_SECTOR * 100, line_dash="dash", line_color="#d64545",
+                          annotation_text="30% sector limit")
+            fig.update_layout(height=280, margin=dict(l=0, r=0, t=20, b=0), yaxis_range=[0, 35])
+            st.plotly_chart(fig, width="stretch", config={"staticPlot": True})
+        else:
+            st.caption("No positions: no stock currently has P(beat NIFTY) ≥ 55%. The book stays in cash.")
+    with right:
+        st.markdown("#### Stress tests (instant shocks)")
+        sdf = view.stress.copy()
+        worst = sdf.loc[sdf["P&L %"].idxmin()] if len(sdf) else None
+        sdf["P&L %"] = sdf["P&L %"].map(lambda x: f"{x:+.2f}%")
+        sdf["P&L ₹"] = sdf["P&L ₹"].map(lambda x: f"{'−' if x < 0 else '+'}₹{abs(x):,.0f}")
+        st.dataframe(sdf, hide_index=True, width="stretch")
+        if worst is not None:
+            st.caption(f"Worst case: **{worst['scenario']}** ({worst['P&L %']:+.2f}%). Shock = beta × market move + "
+                       f"sector move. Limit: worst case ≤ {config.STRESS_WORST_MAX_LOSS:.0%} of capital.")
+
+    st.markdown("#### Applied limits log")
+    with st.container(border=True):
+        for line in view.allocation_log:
+            st.markdown(f"- {md_safe(line)}")
+
+    st.markdown("#### Paper ledger — PAPER, NO REAL ORDERS")
+    led = paper_book().ledger
+    if not led:
+        st.caption("No paper trades yet.")
+    else:
+        st.dataframe(pd.DataFrame([{
+            "time": t.ts.astimezone(config.IST).strftime("%d %b %H:%M:%S"), "ticker": t.ticker, "action": t.action,
+            "weight": f"{t.from_w:.1%} → {t.to_w:.1%}", "paper shares": round(t.shares, 2),
+            "price": f"₹{t.price:,.2f}", "reason": t.reason} for t in reversed(led)]),
+            hide_index=True, width="stretch")
+
+
 def placeholder(phase: int) -> None:
     st.info(f"Coming in Phase {phase}.")
 
@@ -405,7 +547,7 @@ tabs = st.tabs(["🔍 Analyze", "💼 Portfolio", "⚡ Shock Console", "📄 Sou
 with tabs[0]:
     analyze_tab()
 with tabs[1]:
-    placeholder(4)
+    portfolio_tab()
 with tabs[2]:
     placeholder(5)
 with tabs[3]:

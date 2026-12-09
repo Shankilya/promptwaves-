@@ -91,6 +91,16 @@ MAX_INVESTED = 0.85
 MIN_POSITION = 0.02
 DRAWDOWN_HALVE_AT = 0.15
 STRESS_WORST_MAX_LOSS = 0.12
+VAR_CONFIDENCE = 0.95
+# Instant shocks: stock move = beta * market + sector move. "*" = every other sector.
+STRESS_SCENARIOS: list[dict] = [
+    {"name": "NIFTY −10%", "market": -0.10, "sectors": {}},
+    {"name": "RBI +50bp hike", "market": 0.0,
+     "sectors": {"Banks": -0.04, "NBFC": -0.04, "Realty": -0.05, "Auto": -0.05, "IT": -0.01, "FMCG": -0.01,
+                 "*": -0.02}},
+    {"name": "IT sector −15% (US slowdown)", "market": 0.0, "sectors": {"IT": -0.15}},
+    {"name": "Oil +20%", "market": 0.0, "sectors": {"Energy/Conglomerate": 0.03, "*": -0.02}},
+]
 
 # ---------------------------------------------------------------- LLM
 LLM_TIMEOUT_S = 30
